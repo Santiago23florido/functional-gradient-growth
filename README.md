@@ -25,16 +25,15 @@ budget**. Four seeds (`model_seed` 0-3, `train_seed` fixed at 0), 70 epochs:
 
 | seed | test accuracy | architecture | parameters |
 |---|---|---|---|
-| 0 | 0.949 | 11-19-16 | 620 |
-| 1 | 0.940 | 12-17-18 | 624 |
-| 2 | 0.927 | 13-19-14 | 626 |
-| 3 | 0.958 | 9-16-22 | 602 |
-| **mean** | **0.9435** | | |
+| 0 | 0.9523 | 16-19-9 | 593 |
+| 1 | 0.9574 | 9-18-18 | 586 |
+| 2 | 0.9614 | 13-16-15 | 560 |
+| 3 | 0.9587 | 11-17-17 | 583 |
+| **mean** | **0.9575** | | |
 
 **Every seed clears 0.925 individually**, and the four architectures are
-**different from each other** (width ratios 1.46-2.44) rather than four copies
-of one shape. Reproduced exactly — accuracy *and* architecture to the neuron —
-on a re-run; the pipeline is deterministic.
+**different from each other** (width ratios 1.23-2.11) rather than four copies
+of one shape.
 
 Train, validation and test rise **together** — the exact certified method
 converges to the underlying function, it does not memorise the sample.
@@ -58,7 +57,7 @@ at 25 epochs and does not improve by 70):
 | growth criterion | mean | architectures |
 |---|---|---|
 | gain-per-parameter of a *step* (`certified_gain`) | 0.9230 | `15-16-15` in 3 of 4 seeds |
-| **expressivity bottleneck** | **0.9435** | 4 distinct, ratios 1.46-2.44 |
+| **expressivity bottleneck** | **0.9575** | 4 distinct, ratios 1.23-2.11 |
 
 The old rule read the *step's* relative error, which **diverges** (0.64 → 114
 on the easy synthetic function, 229 on the hard one) as the damped projection
