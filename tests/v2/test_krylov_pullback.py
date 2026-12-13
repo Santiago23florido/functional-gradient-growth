@@ -16,7 +16,11 @@ from scalable_fgd.losses import (
     hilbert_sq_norm,
 )
 from scalable_fgd.models import GrowableConvNet, GrowableMLP
-from scalable_fgd.pullback import apply_certified_pullback_step
+from scalable_fgd.pullback import (
+    AdaptiveDampingState,
+    apply_certified_pullback_step,
+    step_certified_pcgls,
+)
 
 
 def test_zero_v1_or_gromo_imports() -> None:
@@ -219,3 +223,31 @@ def test_rademacher_jacobi_probe_unbiased_and_pcgls_growth_safe() -> None:
     pres2 = apply_certified_pullback_step(model, x, y, kr2, loss_kind="mse")
     assert pres2.accepted
     assert pres2.bound_satisfied
+
+
+def test_adaptive_lm_damping_maintains_high_acceptance_and_descent() -> None:
+    """LM adaptive damping must prevent pullback rejection loops and strictly reduce loss."""
+    gen = torch.Generator().manual_seed(61)
+    x = torch.randn(128, 4, generator=gen)
+    y = torch.sin(1.5 * x[:, :1]) + 0.3 * torch.sin(x[:, 0:1] * x[:, 2:3])
+    model = GrowableMLP(4, (12, 12), 1, activation="selu", seed=0)
+    precond = JacobiPreconditioner(mode="jacobi_diag", seed=0)
+    lm = AdaptiveDampingState(damping=1e-3)
+
+    with torch.no_grad():
+        loss_init = float(functional_loss(model(x), y, "mse").item())
+
+    accepted = 0
+    for _ in range(30):
+        _, pres = step_certified_pcgls(
+            model, x, y, "mse", k_max=6, damping_state=lm, preconditioner=precond
+        )
+        assert pres.bound_satisfied
+        if pres.accepted:
+            accepted += 1
+
+    with torch.no_grad():
+        loss_final = float(functional_loss(model(x), y, "mse").item())
+
+    assert accepted / 30.0 >= 0.90
+    assert loss_final < 0.25 * loss_init

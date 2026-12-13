@@ -10,6 +10,7 @@ from torch.func import functional_call, jvp
 
 from scalable_fgd.datasets import make_disjoint_pairs, make_smooth_sin_splits
 from scalable_fgd.growth import (
+    evaluate_functional_residual_u_stat,
     evaluate_omnibus_layer_u_stat,
     evaluate_population_u_stat,
     propose_incoming_direction,
@@ -248,6 +249,40 @@ def test_omnibus_block_u_stat_detects_hard_dificil_and_respects_null() -> None:
         )
         assert ures_n.jackknife_se > 0.0
         null_ts.append(ures_n.t_stat)
+
+    assert abs(statistics.fmean(null_ts)) < 1.0
+    assert max(null_ts) < 2.0
+
+
+def test_rff_functional_u_stat_detects_high_freq_and_respects_h0() -> None:
+    """RFF functional U-stat must strongly detect high-freq datB_dificil and stay null under Bayes noise."""
+    dificil = make_smooth_sin_splits("datB_dificil", train_batches=16, val_batches=16, test_batches=4)
+    m_sig = GrowableMLP(4, (2, 2, 2), 1, activation="selu", seed=0)
+    for _ in range(40):
+        kr = krylov_functional_projection(m_sig, dificil.train_x, dificil.train_y, "mse", k_max=3)
+        apply_certified_pullback_step(m_sig, dificil.train_x, dificil.train_y, kr, "mse")
+
+    pairs_sig = make_disjoint_pairs(dificil.val_x, dificil.val_y, num_pairs=8, seed=0)
+    ref_sq = float(hilbert_sq_norm(dificil.val_y - dificil.val_y.mean(0, keepdim=True)).item())
+    rff_sig = evaluate_functional_residual_u_stat(
+        m_sig, pairs_sig, "mse", ref_residual_sq_norm=ref_sq, seed=0
+    )
+    assert rff_sig.t_stat > 2.5
+    assert rff_sig.effect_size > 1e-3
+
+    # Pure Bayes-noise H_0: y = f(x) + eps across 6 independent trials.
+    null_ts: list[float] = []
+    for trial in range(6):
+        gen = torch.Generator().manual_seed(300 + trial)
+        m_null = GrowableMLP(4, (4, 4, 4), 1, activation="selu", seed=trial)
+        with torch.no_grad():
+            y_va = m_null(dificil.val_x) + torch.randn(dificil.val_y.shape, generator=gen)
+        pairs_n = make_disjoint_pairs(dificil.val_x, y_va, num_pairs=8, seed=trial)
+        rff_n = evaluate_functional_residual_u_stat(
+            m_null, pairs_n, "mse", ref_residual_sq_norm=1.0, seed=trial
+        )
+        assert rff_n.jackknife_se > 0.0
+        null_ts.append(rff_n.t_stat)
 
     assert abs(statistics.fmean(null_ts)) < 1.0
     assert max(null_ts) < 2.0

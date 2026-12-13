@@ -527,6 +527,97 @@ def score_orthogonal_expansion(
         model.train(was_training)
 
 
+@dataclass(frozen=True)
+class FunctionalUStatResult:
+    """Architecture-agnostic RFF functional residual U-statistic (Theorem 3.1 + Rahimi-Recht)."""
+
+    num_pairs: int
+    num_features: int
+    u_stat_full: float
+    jackknife_se: float
+    t_stat: float
+    pair_t_stat: float
+    residual_sq_norm: float
+    effect_size: float
+    snr: float
+
+
+def _u_stat_from_chunks(
+    chunk_grads: Sequence[torch.Tensor],
+    *,
+    eps: float = 1e-15,
+) -> tuple[float, float, float, float, float, float, float, tuple[float, ...]]:
+    """Shared Hoeffding (1948) / Arvesen (1969) / Efron-Stein (1981) order-2 U-stat engine."""
+    k_total = len(chunk_grads)
+    if k_total < 4 or k_total % 2 != 0:
+        raise ValueError(f"Expected an even number >= 4 of disjoint chunks, got {k_total}")
+    num_pairs = k_total // 2
+
+    pair_vals: list[float] = []
+    sum_g: torch.Tensor | None = None
+    sum_g_sq = 0.0
+    for j in range(num_pairs):
+        ga = chunk_grads[2 * j]
+        gb = chunk_grads[2 * j + 1]
+        pair_vals.append(float((ga * gb).sum().item()))
+        sum_g = (ga + gb) if sum_g is None else (sum_g + ga + gb)
+        sum_g_sq += float((ga * ga).sum().item()) + float((gb * gb).sum().item())
+
+    assert sum_g is not None
+    z_tensor = torch.tensor(pair_vals, dtype=torch.float64)
+    pair_mean = float(z_tensor.mean().item())
+    pair_std = float(z_tensor.std(unbiased=True).item())
+
+    if pair_std > eps * max(1.0, abs(pair_mean)):
+        pair_t_stat = pair_mean / (pair_std / math.sqrt(float(num_pairs)))
+    elif pair_mean > 0.0:
+        pair_t_stat = 1e6
+    elif pair_mean < 0.0:
+        pair_t_stat = -1e6
+    else:
+        pair_t_stat = 0.0
+
+    sum_g_sq_norm = float((sum_g * sum_g).sum().item())
+    num_full = sum_g_sq_norm - sum_g_sq
+    u_stat_full = num_full / float(k_total * (k_total - 1))
+    avg_grad_sq = sum_g_sq / float(k_total)
+    snr = u_stat_full / max(avg_grad_sq, eps)
+
+    denom_loo = float((k_total - 1) * (k_total - 2))
+    u_loo_vals: list[float] = []
+    for g_a in chunk_grads:
+        g_a_sq = float((g_a * g_a).sum().item())
+        dot_a_rest = float((g_a * sum_g).sum().item()) - g_a_sq
+        u_loo_vals.append((num_full - 2.0 * dot_a_rest) / denom_loo)
+
+    u_loo_t = torch.tensor(u_loo_vals, dtype=torch.float64)
+    u_loo_mean = float(u_loo_t.mean().item())
+    var_jack = ((k_total - 1.0) / float(k_total)) * float(
+        ((u_loo_t - u_loo_mean) ** 2).sum().item()
+    )
+    jackknife_se = math.sqrt(max(var_jack, 0.0))
+
+    if jackknife_se > eps * max(1.0, abs(u_stat_full)):
+        t_stat = u_stat_full / jackknife_se
+    elif u_stat_full > 0.0:
+        t_stat = 1e6
+    elif u_stat_full < 0.0:
+        t_stat = -1e6
+    else:
+        t_stat = 0.0
+
+    return (
+        pair_mean,
+        pair_std,
+        pair_t_stat,
+        u_stat_full,
+        jackknife_se,
+        t_stat,
+        avg_grad_sq,
+        tuple(pair_vals),
+    )
+
+
 def evaluate_population_u_stat(
     model: GrowableModel,
     layer_idx: int,
@@ -566,74 +657,22 @@ def evaluate_population_u_stat(
             )[0]
             return grad_full[:, old_w:new_w].detach()
 
-        pair_vals: list[float] = []
         chunk_grads: list[torch.Tensor] = []
-        sum_g: torch.Tensor | None = None
-        sum_g_sq = 0.0
-        k_total = 2 * num_pairs
-
         for (xa, ya), (xb, yb) in batch_pairs:
-            ga = _grad_omega(xa, ya)
-            gb = _grad_omega(xb, yb)
-            z_j = float((ga * gb).sum().item())
-            pair_vals.append(z_j)
-            chunk_grads.append(ga)
-            chunk_grads.append(gb)
+            chunk_grads.append(_grad_omega(xa, ya))
+            chunk_grads.append(_grad_omega(xb, yb))
 
-            if sum_g is None:
-                sum_g = ga + gb
-            else:
-                sum_g = sum_g + ga + gb
-            sum_g_sq += float((ga * ga).sum().item()) + float((gb * gb).sum().item())
-
-        assert sum_g is not None
-        z_tensor = torch.tensor(pair_vals, dtype=torch.float64)
-        pair_mean = float(z_tensor.mean().item())
-        pair_std = float(z_tensor.std(unbiased=True).item())
-
-        if pair_std > eps * max(1.0, abs(pair_mean)):
-            pair_t_stat = pair_mean / (pair_std / math.sqrt(float(num_pairs)))
-        elif pair_mean > 0.0:
-            pair_t_stat = 1e6
-        elif pair_mean < 0.0:
-            pair_t_stat = -1e6
-        else:
-            pair_t_stat = 0.0
-
-        sum_g_sq_norm = float((sum_g * sum_g).sum().item())
-        num_full = sum_g_sq_norm - sum_g_sq
-        u_stat_full = num_full / float(k_total * (k_total - 1))
-        avg_grad_sq = sum_g_sq / float(k_total)
+        (
+            pair_mean,
+            pair_std,
+            pair_t_stat,
+            u_stat_full,
+            jackknife_se,
+            t_stat,
+            avg_grad_sq,
+            pair_vals,
+        ) = _u_stat_from_chunks(chunk_grads, eps=eps)
         snr = u_stat_full / max(avg_grad_sq, eps)
-
-        # Arvesen (1969) / Efron-Stein (1981) leave-one-out jackknife variance
-        # for the full order-2 U-statistic U_K: exact O(K) computation using
-        #   U_{(-a)} = ((||S||^2 - Q) - 2 <G_a, S - G_a>) / ((K-1)(K-2)).
-        # Strictly conservative (never downward-biased) under H_0 (mu = 0),
-        # consistent under H_1 (mu != 0), with ~(K-1)x lower noise variance than
-        # disjoint pairs at the same held-out sample budget.
-        denom_loo = float((k_total - 1) * (k_total - 2))
-        u_loo_vals: list[float] = []
-        for g_a in chunk_grads:
-            g_a_sq = float((g_a * g_a).sum().item())
-            dot_a_rest = float((g_a * sum_g).sum().item()) - g_a_sq
-            u_loo_vals.append((num_full - 2.0 * dot_a_rest) / denom_loo)
-
-        u_loo_t = torch.tensor(u_loo_vals, dtype=torch.float64)
-        u_loo_mean = float(u_loo_t.mean().item())
-        var_jack = ((k_total - 1.0) / float(k_total)) * float(
-            ((u_loo_t - u_loo_mean) ** 2).sum().item()
-        )
-        jackknife_se = math.sqrt(max(var_jack, 0.0))
-
-        if jackknife_se > eps * max(1.0, abs(u_stat_full)):
-            t_stat = u_stat_full / jackknife_se
-        elif u_stat_full > 0.0:
-            t_stat = 1e6
-        elif u_stat_full < 0.0:
-            t_stat = -1e6
-        else:
-            t_stat = 0.0
 
         return UStatResult(
             layer_idx=layer_idx,
@@ -646,7 +685,105 @@ def evaluate_population_u_stat(
             t_stat=t_stat,
             avg_grad_sq_norm=avg_grad_sq,
             snr=snr,
-            pair_values=tuple(pair_vals),
+            pair_values=pair_vals,
+        )
+    finally:
+        model.train(was_training)
+
+
+@torch.no_grad()
+def evaluate_functional_residual_u_stat(
+    model: nn.Module,
+    batch_pairs: Sequence[tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]],
+    loss_kind: LossKind = "mse",
+    *,
+    num_features: int = 128,
+    bandwidth_mults: Sequence[float] = (0.25, 0.5, 1.0, 2.0),
+    ref_residual_sq_norm: float | None = None,
+    seed: int = 0,
+    eps: float = 1e-15,
+) -> FunctionalUStatResult:
+    """Architecture-agnostic RFF functional conditional-moment U-statistic test.
+
+    Tests H_0: E[r(x) | x] == 0 directly in H_D using multi-scale Random Fourier
+    Features phi(x) (Rahimi & Recht, 2007; Gretton et al., 2012) and the exact
+    order-2 jackknife U-statistic (Arvesen, 1969; Efron & Stein, 1981).
+
+    Cost is strictly O(N * D) forward-only (zero backward passes). Unlike
+    first-order omega_new=0 probes, this cannot be attenuated by narrow
+    downstream architectural bottlenecks.
+    """
+    num_pairs = len(batch_pairs)
+    if num_pairs < 2:
+        raise ValueError(f"Need at least 2 disjoint pairs, got {num_pairs}")
+
+    was_training = model.training
+    model.eval()
+    try:
+        chunks: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for a, b in batch_pairs:
+            chunks.append(a)
+            chunks.append(b)
+
+        flat_xs = [xb.reshape(xb.shape[0], -1) for xb, _ in chunks]
+        all_x = torch.cat(flat_xs, dim=0)
+        device = all_x.device
+        dtype = all_x.dtype
+        in_dim = int(all_x.shape[1])
+
+        x_mean = all_x.mean(dim=0, keepdim=True)
+        x_std = all_x.std(dim=0, keepdim=True).clamp_min(1e-6)
+
+        # Deterministic multi-scale RFF basis independent of labels y.
+        gen = torch.Generator(device="cpu").manual_seed(int(seed) + 4242)
+        n_scales = max(1, len(bandwidth_mults))
+        per_scale = max(4, int(num_features) // n_scales)
+        w_parts: list[torch.Tensor] = []
+        for mult in bandwidth_mults:
+            gamma = max(float(mult) * math.sqrt(float(in_dim)), 1e-6)
+            w_parts.append(torch.randn((in_dim, per_scale), generator=gen, dtype=dtype) / gamma)
+        w_rff = torch.cat(w_parts, dim=1).to(device)
+        d_eff = int(w_rff.shape[1])
+        b_rff = (2.0 * math.pi * torch.rand((1, d_eff), generator=gen, dtype=dtype)).to(device)
+        norm_factor = math.sqrt(2.0 / float(d_eff))
+
+        chunk_embeddings: list[torch.Tensor] = []
+        r_sq_acc = 0.0
+        for (xb, yb), x_flat in zip(chunks, flat_xs):
+            out = model(xb)
+            r_b = functional_gradient(out, yb, loss_kind)
+            r_sq_acc += float(hilbert_sq_norm(r_b).item())
+            z_b = (x_flat - x_mean) / x_std
+            phi_b = norm_factor * torch.cos(z_b @ w_rff + b_rff)  # (m_b, D)
+            # Empirical embedding G_a = (1/m_a) sum_i r_i phi(x_i)^T in R^{c x D}.
+            g_a = (r_b.transpose(0, 1) @ phi_b) / float(max(1, xb.shape[0]))
+            chunk_embeddings.append(g_a)
+
+        res_sq_norm = r_sq_acc / float(len(chunks))
+        (
+            _pair_mean,
+            _pair_std,
+            pair_t_stat,
+            u_stat_full,
+            jackknife_se,
+            t_stat,
+            avg_grad_sq,
+            _pair_vals,
+        ) = _u_stat_from_chunks(chunk_embeddings, eps=eps)
+        snr = u_stat_full / max(avg_grad_sq, eps)
+        denom_ref = ref_residual_sq_norm if (ref_residual_sq_norm is not None and ref_residual_sq_norm > eps) else res_sq_norm
+        effect_size = max(u_stat_full, 0.0) / max(denom_ref, eps)
+
+        return FunctionalUStatResult(
+            num_pairs=num_pairs,
+            num_features=d_eff,
+            u_stat_full=u_stat_full,
+            jackknife_se=jackknife_se,
+            t_stat=t_stat,
+            pair_t_stat=pair_t_stat,
+            residual_sq_norm=res_sq_norm,
+            effect_size=effect_size,
+            snr=snr,
         )
     finally:
         model.train(was_training)

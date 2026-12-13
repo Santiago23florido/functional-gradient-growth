@@ -26,13 +26,47 @@ import math
 import torch
 from torch import nn
 
-from scalable_fgd.krylov import KrylovResult
+from scalable_fgd.krylov import (
+    JacobiPreconditioner,
+    KrylovResult,
+    krylov_functional_projection,
+)
 from scalable_fgd.losses import (
     LossKind,
     functional_loss,
     hilbert_norm,
     smoothness_constant,
 )
+
+
+@dataclass
+class AdaptiveDampingState:
+    """Levenberg-Marquardt trust-region damping controller (Marquardt, 1963).
+
+    Adapts the dimensionless PCGLS damping lambda based on Lemma 2.1 pullback
+    feedback so ||u|| remains well-conditioned in tight nonlinear valleys
+    without stalling in float32 pullback rejection loops.
+    """
+
+    damping: float = 1e-2
+    damping_min: float = 1e-5
+    damping_max: float = 1e2
+    reject_grow: float = 3.5
+    backtrack_grow: float = 1.4
+    clean_shrink: float = 0.75
+
+    def on_accept(self, backtracks: int, defect: float, cos_phi: float) -> None:
+        if backtracks == 0 and defect <= 0.25 * max(cos_phi, 1e-8):
+            self.damping = max(self.damping_min, self.damping * self.clean_shrink)
+        elif backtracks >= 2:
+            self.damping = min(self.damping_max, self.damping * self.backtrack_grow)
+
+    def on_reject(self) -> None:
+        self.damping = min(self.damping_max, self.damping * self.reject_grow)
+
+    def on_growth(self) -> None:
+        """Relax damping mildly after function-preserving growth so new capacity wakes up."""
+        self.damping = min(self.damping, 1e-2)
 
 
 @dataclass(frozen=True)
@@ -241,3 +275,82 @@ def apply_certified_pullback_step(
             )
     finally:
         model.train(was_training)
+
+
+def step_certified_pcgls(
+    model: nn.Module,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    loss_kind: LossKind = "mse",
+    *,
+    k_max: int = 5,
+    k_min: int = 1,
+    c_min: float = 0.95,
+    damping: float = 0.0,
+    damping_state: AdaptiveDampingState | None = None,
+    preconditioner: JacobiPreconditioner | None = None,
+    tau_pull: float = 0.5,
+    step_scale: float = 1.0,
+    max_damping_retries: int = 3,
+) -> tuple[KrylovResult, PullbackStepResult]:
+    """Combined (P)CGLS projection + Lemma 2.1 certified pullback with LM damping retry."""
+    if damping_state is None:
+        kres = krylov_functional_projection(
+            model,
+            x,
+            y,
+            loss_kind=loss_kind,
+            k_max=k_max,
+            k_min=k_min,
+            c_min=c_min,
+            damping=damping,
+            preconditioner=preconditioner,
+        )
+        pres = apply_certified_pullback_step(
+            model,
+            x,
+            y,
+            kres,
+            loss_kind=loss_kind,
+            tau_pull=tau_pull,
+            step_scale=step_scale,
+        )
+        return kres, pres
+
+    last_kres: KrylovResult | None = None
+    last_pres: PullbackStepResult | None = None
+    for attempt in range(max_damping_retries + 1):
+        # Only update the preconditioner on the first attempt of a batch; retries reuse M_t.
+        cur_precond = preconditioner if attempt == 0 else preconditioner
+        kres = krylov_functional_projection(
+            model,
+            x,
+            y,
+            loss_kind=loss_kind,
+            k_max=k_max,
+            k_min=k_min,
+            c_min=c_min,
+            damping=damping_state.damping,
+            preconditioner=cur_precond,
+        )
+        pres = apply_certified_pullback_step(
+            model,
+            x,
+            y,
+            kres,
+            loss_kind=loss_kind,
+            tau_pull=tau_pull,
+            step_scale=step_scale,
+        )
+        last_kres, last_pres = kres, pres
+        if pres.accepted:
+            damping_state.on_accept(
+                pres.backtracks, pres.pullback_defect, math.sqrt(max(kres.cos2, 0.0))
+            )
+            return kres, pres
+        damping_state.on_reject()
+        if kres.k_used == 0 or kres.dot_rg <= 1e-12:
+            break
+
+    assert last_kres is not None and last_pres is not None
+    return last_kres, last_pres
