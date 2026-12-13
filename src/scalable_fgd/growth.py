@@ -454,7 +454,7 @@ def score_orthogonal_expansion(
         v_perp_norm = math.sqrt(max(v_perp_sq, 0.0))
         v_raw_norm = float(v_raw.norm().item())
 
-        if v_perp_sq <= eps or r_sq <= eps:
+        if v_perp_sq <= 1e-30 or r_sq <= eps:
             return ExpansionCandidateScore(
                 layer_idx=layer_idx,
                 num_new=num_new,
@@ -469,7 +469,10 @@ def score_orthogonal_expansion(
                 max_func_preservation_err=max_pres_err,
             )
 
-        # Single JVP strictly wrt the newly inserted outgoing weights omega_new.
+        # Single JVP strictly wrt the newly inserted outgoing weights omega_new,
+        # using unit-norm direction v_hat = v_perp / ||v_perp||_F to prevent
+        # float32 ||B_l||^4 underflow in deep ConvNets.
+        v_hat = v_perp / v_perp_norm
         named_params = tuple((n, p) for n, p in expanded.named_parameters() if p.requires_grad)
         primal_dict = {n: p.detach() for n, p in named_params}
         buffers = {n: b.detach() for n, b in expanded.named_buffers()}
@@ -477,31 +480,32 @@ def score_orthogonal_expansion(
         for n, p in named_params:
             t = torch.zeros_like(p)
             if n == out_weight_name:
-                t[:, old_w:new_w].copy_(v_perp)
+                t[:, old_w:new_w].copy_(v_hat)
             tangent_dict[n] = t
 
         def _f_exp(state: dict[str, torch.Tensor]) -> torch.Tensor:
             return functional_call(expanded, {**state, **buffers}, (x,))
 
-        _, g_new = jvp(_f_exp, (primal_dict,), (tangent_dict,))
-        g_new = g_new.detach()
-        g_new_sq = float(hilbert_sq_norm(g_new).item())
+        _, g_hat_new = jvp(_f_exp, (primal_dict,), (tangent_dict,))
+        g_hat_new = g_hat_new.detach()
+        g_hat_new_sq = float(hilbert_sq_norm(g_hat_new).item())
 
         # Double-pass Modified Gram-Schmidt orthogonalization against Krylov basis Q_k.
-        g_perp = g_new.clone()
+        g_hat_perp = g_hat_new.clone()
         if basis_Q.ndim >= 2 and basis_Q.shape[0] > 0:
             for _ in range(2):
                 for j in range(basis_Q.shape[0]):
                     q_j = basis_Q[j]
-                    coeff = hilbert_inner(g_perp, q_j)
-                    g_perp = g_perp - coeff * q_j
+                    coeff = hilbert_inner(g_hat_perp, q_j)
+                    g_hat_perp = g_hat_perp - coeff * q_j
 
-        g_perp_sq = float(hilbert_sq_norm(g_perp).item())
-        orth_ratio = (g_perp_sq / g_new_sq) if g_new_sq > eps else 0.0
+        g_hat_perp_sq = float(hilbert_sq_norm(g_hat_perp).item())
+        orth_ratio = (g_hat_perp_sq / g_hat_new_sq) if g_hat_new_sq > 1e-30 else 0.0
 
-        if g_perp_sq > eps and g_perp_sq > 1e-10 * max(g_new_sq, eps):
-            # Exact additive alignment gain: ||v_perp||_F^4 / (||r||_B^2 * ||g_perp||_B^2).
-            delta_align = (v_perp_sq * v_perp_sq) / (r_sq * g_perp_sq)
+        if g_hat_perp_sq > 1e-30 and g_hat_perp_sq > 1e-10 * max(g_hat_new_sq, 1e-30):
+            # Exact additive alignment gain:
+            #   ||v_perp||^4 / (||r||^2 ||B_l v_perp,perp||^2) == ||v_perp||^2 / (||r||^2 ||g_hat_perp||^2).
+            delta_align = v_perp_sq / (r_sq * g_hat_perp_sq)
             delta_align = min(1.0, max(0.0, delta_align))
         else:
             delta_align = 0.0
@@ -512,8 +516,8 @@ def score_orthogonal_expansion(
             delta_alignment=delta_align,
             raw_gradmax_norm=v_raw_norm,
             perp_grad_norm=v_perp_norm,
-            g_new_sq_norm=g_new_sq,
-            g_perp_sq_norm=g_perp_sq,
+            g_new_sq_norm=g_hat_new_sq * v_perp_sq,
+            g_perp_sq_norm=g_hat_perp_sq * v_perp_sq,
             orthogonality_ratio=orth_ratio,
             param_cost=param_cost,
             score_per_param=delta_align / float(max(1, param_cost)),
