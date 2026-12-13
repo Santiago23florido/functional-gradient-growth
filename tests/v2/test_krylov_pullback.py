@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 from torch.func import functional_call, jvp
 
-from scalable_fgd.krylov import krylov_functional_projection
+from scalable_fgd.krylov import JacobiPreconditioner, krylov_functional_projection
 from scalable_fgd.losses import (
     functional_gradient,
     functional_loss,
@@ -164,3 +164,58 @@ def test_lemma21_certified_descent_and_exact_rollback() -> None:
     assert pres_rej.eta_applied == 0.0
     for p, p0 in zip(m_rej.parameters(), orig):
         assert torch.equal(p.detach(), p0)
+
+
+def test_rademacher_jacobi_probe_unbiased_and_pcgls_growth_safe() -> None:
+    """Verify Rademacher VJP probe matches diag(J^T J) and PCGLS preserves orthogonality across growth."""
+    gen = torch.Generator().manual_seed(55)
+    x = torch.randn(32, 4, generator=gen)
+    y = torch.randn(32, 1, generator=gen)
+    model = GrowableMLP(4, (4, 4), 1, activation="selu", seed=0)
+    model.eval()
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+    m = float(x.shape[0])
+
+    # Exact diag(J^T J) via explicit per-sample gradients on this tiny test network.
+    out = model(x)
+    exact_diag = [torch.zeros_like(p) for p in params]
+    for i in range(x.shape[0]):
+        g_i = torch.autograd.grad(out[i, 0], params, retain_graph=True)
+        for acc, g in zip(exact_diag, g_i):
+            acc.add_(g.detach() ** 2 / m)
+
+    # Monte Carlo average of (J^T xi)^2 over 256 Rademacher probes.
+    precond = JacobiPreconditioner(mode="jacobi_diag", seed=0)
+    mc_diag = [torch.zeros_like(p) for p in params]
+    n_mc = 256
+    for idx in range(n_mc):
+        xi = precond.sample_rademacher(out)
+        h = torch.autograd.grad(
+            out, params, grad_outputs=xi / m, retain_graph=(idx < n_mc - 1)
+        )
+        for acc, g in zip(mc_diag, h):
+            acc.add_(g.detach() ** 2 / float(n_mc))
+
+    exact_total = sum(float(t.sum().item()) for t in exact_diag)
+    mc_total = sum(float(t.sum().item()) for t in mc_diag)
+    assert abs(mc_total - exact_total) / max(exact_total, 1e-8) < 0.15
+
+    # Verify PCGLS monotonicity, orthonormal basis, and seamless handling of expand_layer().
+    kr1 = krylov_functional_projection(
+        model, x, y, loss_kind="mse", k_max=4, k_min=4, c_min=1.0, damping=0.0, preconditioner=precond
+    )
+    assert kr1.cos2 > 0.0
+    for prev, curr in zip(kr1.cos2_history[:-1], kr1.cos2_history[1:]):
+        assert curr >= prev - 1e-5
+    r_norm = max(1e-8, float(hilbert_sq_norm(kr1.residual).sqrt().item()))
+    for j in range(kr1.basis.shape[0]):
+        assert abs(float(hilbert_inner(kr1.unexplained, kr1.basis[j]).item())) / r_norm < 1e-5
+
+    # Expand model width and run PCGLS again with the SAME preconditioner instance.
+    model.expand_layer(0, torch.randn(2, 4, generator=gen))
+    kr2 = krylov_functional_projection(
+        model, x, y, loss_kind="mse", k_max=4, c_min=0.95, damping=1e-2, preconditioner=precond
+    )
+    pres2 = apply_certified_pullback_step(model, x, y, kr2, loss_kind="mse")
+    assert pres2.accepted
+    assert pres2.bound_satisfied

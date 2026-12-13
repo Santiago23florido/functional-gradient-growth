@@ -7,11 +7,16 @@ external GroMo dependencies and zero Jacobian/Gram materialization.
 from scalable_fgd.growth import (
     ExpansionCandidateScore,
     UStatResult,
+    evaluate_omnibus_layer_u_stat,
     evaluate_population_u_stat,
     propose_incoming_direction,
     score_orthogonal_expansion,
 )
-from scalable_fgd.krylov import KrylovResult, krylov_functional_projection
+from scalable_fgd.krylov import (
+    JacobiPreconditioner,
+    KrylovResult,
+    krylov_functional_projection,
+)
 from scalable_fgd.losses import (
     functional_gradient,
     functional_loss,
@@ -27,11 +32,13 @@ __all__ = [
     "ExpansionCandidateScore",
     "GrowableConvNet",
     "GrowableMLP",
+    "JacobiPreconditioner",
     "KrylovResult",
     "PullbackStepResult",
     "UStatResult",
     "apply_certified_pullback_step",
     "count_parameters",
+    "evaluate_omnibus_layer_u_stat",
     "evaluate_population_u_stat",
     "functional_gradient",
     "functional_loss",

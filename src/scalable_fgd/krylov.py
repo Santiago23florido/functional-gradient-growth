@@ -1,18 +1,19 @@
-"""Matrix-free k-step Krylov (CGLS) functional projection in O(kP) time and O(P) memory.
+"""Matrix-free k-step (Preconditioned) Krylov CGLS functional projection in O(kP).
 
 Computes an approximate projection of the functional gradient r = grad_f L(f)
 onto the neural tangent space range(J_theta) via k <= k_max steps of Conjugate
-Gradient for Least Squares (Hestenes & Stiefel, 1952):
+Gradient for Least Squares (Hestenes & Stiefel, 1952; Bjorck, 1996):
 
-    u^(k) = argmin_{u in K_k(J^T J, J^T r)} || J_theta u - r ||_B^2.
+    u^(k) = argmin_{u in K_k(M^{-1} J^T J, M^{-1} J^T r)}
+            || J_theta u - r ||_B^2 + damping * <u, M u>.
 
 Key properties:
 - Strictly O(P) memory: never forms J, J^T J, or J J^T.
-- Uses 1 forward-mode JVP (`torch.func.jvp`) + 1 reverse-mode VJP per step.
-- Monotonically increases cos^2(J_theta u^(k), r) at every step.
-- Implicit spectral regularization (Nemirovskii, 1986; Hansen, 1998): small
-  k_max prevents inverting near-zero singular values, keeping ||u|| well-scaled
-  and using at most k_max << M degrees of freedom (no P >= M interpolation).
+- Optional O(P) Jacobi preconditioner M_t ~= diag(J_t^T J_t) estimated via a
+  single Rademacher VJP probe (Bekas et al., 2007) + EMA, equilibrating layer
+  scales across Conv2d/Linear/readout blocks without leaving range(J_theta).
+- Because range(J M^{-1/2}) == range(J), Lemma 2.1, Theorem 2.3, and the exact
+  additive growth identity cos^2(Q_k) + Delta A_l(alpha) hold unchanged.
 - Returns the exact orthonormal Krylov basis Q_k and orthogonal unexplained
   residual rho = r - P_{Q_k} r so structural growth optimizes the exact same
   Hilbert objective cos^2(., r).
@@ -21,6 +22,8 @@ Key properties:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+from typing import Literal
 
 import torch
 from torch import nn
@@ -34,10 +37,99 @@ from scalable_fgd.losses import (
     hilbert_sq_norm,
 )
 
+PrecondMode = Literal["none", "jacobi_block", "jacobi_diag"]
+
+
+class JacobiPreconditioner:
+    """O(P) online diagonal/block-diagonal Jacobi preconditioner M_t ~= diag(J_t^T J_t).
+
+    Uses unbiased Rademacher VJP probes h = J^T xi with xi_ic in {-sqrt(m), +sqrt(m)},
+    which satisfy E[h_p^2] = ||J_{:, p}||_B^2 = (J^T J)_{p, p} exactly.
+    Automatically handles parameter shape changes after structural growth.
+    """
+
+    def __init__(
+        self,
+        mode: PrecondMode = "jacobi_diag",
+        *,
+        ema_decay: float = 0.9,
+        blend_block: float = 0.35,
+        floor_rel: float = 1e-2,
+        floor_abs: float = 1e-6,
+        init_probes: int = 4,
+        seed: int = 0,
+    ) -> None:
+        if mode not in ("none", "jacobi_block", "jacobi_diag"):
+            raise ValueError(f"Unsupported preconditioner mode: {mode!r}")
+        self.mode: PrecondMode = mode
+        self.ema_decay = float(ema_decay)
+        self.blend_block = float(blend_block)
+        self.floor_rel = float(floor_rel)
+        self.floor_abs = float(floor_abs)
+        self.init_probes = max(1, int(init_probes))
+        self._gen = torch.Generator(device="cpu").manual_seed(int(seed) + 7919)
+        self._ema: dict[str, torch.Tensor] = {}
+        self._steps: dict[str, int] = {}
+
+    def needs_init(self, names: tuple[str, ...], params: tuple[torch.Tensor, ...]) -> bool:
+        for name, p in zip(names, params):
+            cur = self._ema.get(name)
+            if cur is None or cur.shape != p.shape or cur.device != p.device:
+                return True
+        return False
+
+    def sample_rademacher(self, template: torch.Tensor) -> torch.Tensor:
+        """Sample xi with entries in {-sqrt(m), +sqrt(m)} so E[(J^T xi)^2] = diag(J^T J)."""
+        m = max(1, int(template.shape[0]))
+        signs = torch.randint(0, 2, template.shape, generator=self._gen, dtype=torch.int8)
+        xi = (signs.to(dtype=template.dtype) * 2.0 - 1.0) * math.sqrt(float(m))
+        return xi.to(device=template.device)
+
+    def update(
+        self,
+        names: tuple[str, ...],
+        params: tuple[torch.Tensor, ...],
+        sq_est: tuple[torch.Tensor, ...],
+    ) -> None:
+        for name, p, est in zip(names, params, sq_est):
+            cur = self._ema.get(name)
+            if cur is None or cur.shape != p.shape or cur.device != p.device:
+                self._ema[name] = est.detach().clone()
+                self._steps[name] = 1
+            else:
+                cur.mul_(self.ema_decay).add_(est.detach(), alpha=1.0 - self.ema_decay)
+                self._steps[name] = self._steps.get(name, 1) + 1
+
+    def get_diag_and_inv(
+        self,
+        names: tuple[str, ...],
+        params: tuple[torch.Tensor, ...],
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+        m_diag: list[torch.Tensor] = []
+        m_inv: list[torch.Tensor] = []
+        for name, p in zip(names, params):
+            ema = self._ema[name]
+            step = self._steps.get(name, 1)
+            bias_corr = 1.0 - (self.ema_decay ** step)
+            v_hat = ema / max(bias_corr, 1e-8)
+            block_mean = float(v_hat.mean().item())
+            block_mean_safe = max(block_mean, self.floor_abs)
+
+            if self.mode == "jacobi_block":
+                d = torch.full_like(p, block_mean_safe)
+            else:
+                floor_val = max(self.floor_rel * block_mean_safe, self.floor_abs)
+                d = (1.0 - self.blend_block) * v_hat + self.blend_block * block_mean_safe
+                d = d.clamp_min(floor_val)
+
+            m_diag.append(d)
+            m_inv.append(1.0 / d)
+        return tuple(m_diag), tuple(m_inv)
+
 
 @dataclass(frozen=True)
 class KrylovResult:
-    """Output of a k-step matrix-free Krylov functional projection."""
+    """Output of a k-step matrix-free (Preconditioned) Krylov functional projection."""
 
     updates: tuple[torch.Tensor, ...]
     velocity: torch.Tensor
@@ -66,6 +158,12 @@ def _param_dot(
     return total
 
 
+def _param_mul(
+    a: tuple[torch.Tensor, ...], b: tuple[torch.Tensor, ...]
+) -> tuple[torch.Tensor, ...]:
+    return tuple(x * y for x, y in zip(a, b))
+
+
 def _param_add_scaled(
     a: tuple[torch.Tensor, ...], alpha: float | torch.Tensor, b: tuple[torch.Tensor, ...]
 ) -> tuple[torch.Tensor, ...]:
@@ -82,9 +180,10 @@ def krylov_functional_projection(
     c_min: float = 0.25,
     k_min: int = 1,
     damping: float = 0.0,
+    preconditioner: JacobiPreconditioner | None = None,
     eps: float = 1e-12,
 ) -> KrylovResult:
-    """Run up to `k_max` matrix-free CGLS iterations on `min_u ||J u - r||_B^2`.
+    """Run up to `k_max` matrix-free (P)CGLS iterations on `min_u ||J u - r||_B^2 + damping <u, M u>`.
 
     Stops early once `j >= k_min` and `cos^2(J u^(j), r) >= c_min`.
     """
@@ -163,13 +262,31 @@ def krylov_functional_projection(
                 for p, g in zip(params, grads)
             )
 
-        # Initialize CGLS: u_0 = 0, rho_0 = r, s_0 = J^T r, p_0 = s_0.
+        # Optional O(P) Jacobi preconditioner update via Rademacher VJP probe(s)
+        # on the exact same forward graph.
+        use_precond = preconditioner is not None and preconditioner.mode != "none"
+        m_diag: tuple[torch.Tensor, ...] | None = None
+        m_inv: tuple[torch.Tensor, ...] | None = None
+        if use_precond:
+            assert preconditioner is not None
+            n_probes = preconditioner.init_probes if preconditioner.needs_init(names, params) else 1
+            sq_acc = tuple(torch.zeros_like(p) for p in params)
+            for _ in range(n_probes):
+                xi = preconditioner.sample_rademacher(r)
+                h = _apply_jt(xi, retain_graph=True)
+                sq_acc = tuple(acc + g_h * g_h for acc, g_h in zip(sq_acc, h))
+            sq_mean = tuple(acc / float(n_probes) for acc in sq_acc)
+            preconditioner.update(names, params, sq_mean)
+            m_diag, m_inv = preconditioner.get_diag_and_inv(names, params)
+
+        # Initialize (P)CGLS: u_0 = 0, rho_0 = r, s_0 = J^T r, z_0 = M^{-1} s_0, p_0 = z_0.
         u = zero_u
         g = zero_g
         rho = r.clone()
         s = _apply_jt(rho, retain_graph=(k_max > 1))
-        p = s
-        gamma = float(_param_dot(s, s).item())
+        z = _param_mul(m_inv, s) if m_inv is not None else s
+        p = z
+        gamma = float(_param_dot(s, z).item())
 
         basis_vectors: list[torch.Tensor] = []
         cos2_history: list[float] = []
@@ -181,7 +298,11 @@ def krylov_functional_projection(
                 q_sq = float(hilbert_sq_norm(q).item())
                 denom = q_sq
                 if damping > 0.0:
-                    denom = denom + damping * float(_param_dot(p, p).item())
+                    if m_diag is not None:
+                        p_m_p = float(_param_dot(p, _param_mul(m_diag, p)).item())
+                    else:
+                        p_m_p = float(_param_dot(p, p).item())
+                    denom = denom + damping * p_m_p
                 if not (denom > eps and torch.isfinite(torch.tensor(denom))):
                     break
 
@@ -214,15 +335,17 @@ def krylov_functional_projection(
                 if step == k_max:
                     break
 
-                # Residual-side gradient for next conjugate direction.
+                # Residual-side normal gradient for next M-conjugate direction.
                 s = _apply_jt(rho, retain_graph=(step < k_max - 1))
                 if damping > 0.0:
-                    s = _param_add_scaled(s, -damping, u)
-                gamma_new = float(_param_dot(s, s).item())
+                    m_u = _param_mul(m_diag, u) if m_diag is not None else u
+                    s = _param_add_scaled(s, -damping, m_u)
+                z = _param_mul(m_inv, s) if m_inv is not None else s
+                gamma_new = float(_param_dot(s, z).item())
                 if not (gamma_new > eps):
                     break
                 beta = gamma_new / gamma
-                p = _param_add_scaled(s, beta, p)
+                p = _param_add_scaled(z, beta, p)
                 gamma = gamma_new
 
         # Exact orthogonal projection of r onto Q_k^perp so rho is strictly

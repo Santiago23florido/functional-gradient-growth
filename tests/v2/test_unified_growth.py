@@ -10,6 +10,7 @@ from torch.func import functional_call, jvp
 
 from scalable_fgd.datasets import make_disjoint_pairs, make_smooth_sin_splits
 from scalable_fgd.growth import (
+    evaluate_omnibus_layer_u_stat,
     evaluate_population_u_stat,
     propose_incoming_direction,
     score_orthogonal_expansion,
@@ -208,6 +209,43 @@ def test_u_stat_signal_vs_null_calibration() -> None:
         a, b = propose_incoming_direction(m_null, 0, dificil.train_x, kr_n.unexplained, num_new=1, seed=trial)
         pairs_n = make_disjoint_pairs(dificil.val_x, y_va, num_pairs=8, seed=trial)
         ures_n = evaluate_population_u_stat(m_null, 0, a, b, pairs_n, loss_kind="mse")
+        assert ures_n.jackknife_se > 0.0
+        null_ts.append(ures_n.t_stat)
+
+    assert abs(statistics.fmean(null_ts)) < 1.0
+    assert max(null_ts) < 2.0
+
+
+def test_omnibus_block_u_stat_detects_hard_dificil_and_respects_null() -> None:
+    """Omnibus num_probe=8 U-stat must detect high-freq datB_dificil even after 40 steps and stay null on H_0."""
+    dificil = make_smooth_sin_splits("datB_dificil", train_batches=16, val_batches=16, test_batches=4)
+    m_sig = GrowableMLP(4, (2, 2, 2), 1, activation="selu", seed=0)
+    for _ in range(40):
+        kr = krylov_functional_projection(m_sig, dificil.train_x, dificil.train_y, "mse", k_max=3)
+        apply_certified_pullback_step(m_sig, dificil.train_x, dificil.train_y, kr, "mse")
+
+    kr_sig = krylov_functional_projection(m_sig, dificil.train_x, dificil.train_y, "mse", k_max=5, c_min=1.0)
+    pairs_sig = make_disjoint_pairs(dificil.val_x, dificil.val_y, num_pairs=8, seed=0)
+    max_t = max(
+        evaluate_omnibus_layer_u_stat(
+            m_sig, l_idx, dificil.train_x, kr_sig.unexplained, pairs_sig, "mse", num_probe=8, seed=l_idx
+        ).t_stat
+        for l_idx in range(m_sig.growable_layer_count)
+    )
+    assert max_t > 2.0
+
+    null_ts: list[float] = []
+    for trial in range(5):
+        gen = torch.Generator().manual_seed(200 + trial)
+        m_null = GrowableMLP(4, (4, 4, 4), 1, activation="selu", seed=trial)
+        with torch.no_grad():
+            y_tr = m_null(dificil.train_x) + torch.randn(dificil.train_y.shape, generator=gen)
+            y_va = m_null(dificil.val_x) + torch.randn(dificil.val_y.shape, generator=gen)
+        kr_n = krylov_functional_projection(m_null, dificil.train_x, y_tr, "mse", k_max=3)
+        pairs_n = make_disjoint_pairs(dificil.val_x, y_va, num_pairs=8, seed=trial)
+        ures_n = evaluate_omnibus_layer_u_stat(
+            m_null, 0, dificil.train_x, kr_n.unexplained, pairs_n, "mse", num_probe=8, seed=trial
+        )
         assert ures_n.jackknife_se > 0.0
         null_ts.append(ures_n.t_stat)
 

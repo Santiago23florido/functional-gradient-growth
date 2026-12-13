@@ -106,12 +106,13 @@ def _propose_linear_layer(
     seed: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Propose `(alpha, bias)` for `GrowableMLP.layers[layer_idx]` using `a_in` and `g_out`."""
+    """Propose diverse multi-scale `(alpha, bias)` for `GrowableMLP.layers[layer_idx]`."""
     in_layer = model.layers[layer_idx]
     fan_in = int(in_layer.in_features)
     device = a_in.device
     dtype = a_in.dtype
     scale = _layer_weight_scale(in_layer)
+    scale_mults = (0.5, 1.0, 2.0, 4.0)
 
     # GradMax cross-covariance M = g_out^T a_in in R^{fan_out x fan_in}.
     m_mat = g_out.transpose(0, 1) @ a_in
@@ -119,7 +120,7 @@ def _propose_linear_layer(
     if torch.isfinite(m_mat).all() and float(m_mat.norm().item()) > eps:
         try:
             _, svals, vh = torch.linalg.svd(m_mat, full_matrices=False)
-            for idx in range(min(int(vh.shape[0]), max(num_new, 3))):
+            for idx in range(min(int(vh.shape[0]), max(num_new, 4))):
                 if float(svals[idx].item()) > eps:
                     svd_dirs.append(vh[idx].detach())
         except RuntimeError:
@@ -127,60 +128,83 @@ def _propose_linear_layer(
 
     gen = torch.Generator(device="cpu").manual_seed(int(seed) + 97 * (layer_idx + 1))
 
-    if num_new == 1:
-        # Screen SVD directions (at multiple nonlinear scales) + random nonlinear
-        # probes with nonzero biases using exact local ||g_out^T sigma(a_in alpha + b)||_F.
-        cand_alphas: list[torch.Tensor] = []
-        cand_biases: list[torch.Tensor] = []
+    # Build a rich multi-scale candidate bank (SVD directions + multi-scale nonlinear probes).
+    cand_alphas: list[torch.Tensor] = []
+    cand_biases: list[torch.Tensor] = []
 
-        for v in svd_dirs[:2]:
-            for mult in (0.5, 1.0, 2.0):
-                cand_alphas.append(_normalize_rows(v.unsqueeze(0), scale * mult, eps).squeeze(0))
-                cand_biases.append(torch.zeros((), device=device, dtype=dtype))
-                # Also test a centered bias offset so activation nonlinearity engages.
-                proj = a_in @ cand_alphas[-1]
-                med_proj = float(proj.median().item())
-                cand_alphas.append(cand_alphas[-1].clone())
-                cand_biases.append(torch.tensor(-med_proj, device=device, dtype=dtype))
+    for v in svd_dirs[: max(2, num_new)]:
+        for mult in scale_mults:
+            w = _normalize_rows(v.unsqueeze(0), scale * mult, eps).squeeze(0)
+            cand_alphas.append(w)
+            cand_biases.append(torch.zeros((), device=device, dtype=dtype))
+            proj = a_in @ w
+            med_proj = float(proj.median().item())
+            cand_alphas.append(w.clone())
+            cand_biases.append(torch.tensor(-med_proj, device=device, dtype=dtype))
 
-        if n_random_probes > 0:
-            rand_w = torch.randn((n_random_probes, fan_in), generator=gen, dtype=dtype).to(device)
-            rand_w = _normalize_rows(rand_w, scale, eps)
-            # Sample biases near the empirical range of projections a_in @ w^T
+    total_rand = max(int(n_random_probes), num_new * 4)
+    if total_rand > 0:
+        n_per_scale = max(2, (total_rand + len(scale_mults) - 1) // len(scale_mults))
+        for mult in scale_mults:
+            rand_w = torch.randn((n_per_scale, fan_in), generator=gen, dtype=dtype).to(device)
+            rand_w = _normalize_rows(rand_w, scale * mult, eps)
             projs = a_in @ rand_w.transpose(0, 1)
-            q_idx = torch.randint(0, max(1, a_in.shape[0]), (n_random_probes,), generator=gen)
-            rand_b = -projs[q_idx.to(device), torch.arange(n_random_probes, device=device)]
-            for idx in range(n_random_probes):
+            q_idx = torch.randint(0, max(1, a_in.shape[0]), (n_per_scale,), generator=gen)
+            rand_b = -projs[q_idx.to(device), torch.arange(n_per_scale, device=device)]
+            for idx in range(n_per_scale):
                 cand_alphas.append(rand_w[idx])
                 cand_biases.append(rand_b[idx])
 
-        if not cand_alphas:
-            w_fb = torch.randn((1, fan_in), generator=gen, dtype=dtype).to(device)
-            return _normalize_rows(w_fb, scale, eps), torch.zeros(1, device=device, dtype=dtype)
+    if not cand_alphas:
+        w_fb = torch.randn((num_new, fan_in), generator=gen, dtype=dtype).to(device)
+        return _normalize_rows(w_fb, scale, eps), torch.zeros(num_new, device=device, dtype=dtype)
 
-        alpha_bank = torch.stack(cand_alphas, dim=0)  # (C, fan_in)
-        bias_bank = torch.stack(cand_biases, dim=0)   # (C,)
-        with torch.no_grad():
-            pre = a_in @ alpha_bank.transpose(0, 1) + bias_bank.unsqueeze(0)  # (m, C)
-            act = model.activation(pre)                                        # (m, C)
-            # Exact local outgoing gradient for each candidate: (fan_out, C)
+    alpha_bank = torch.stack(cand_alphas, dim=0)  # (C, fan_in)
+    bias_bank = torch.stack(cand_biases, dim=0)   # (C,)
+
+    with torch.no_grad():
+        pre = a_in @ alpha_bank.transpose(0, 1) + bias_bank.unsqueeze(0)  # (m, C)
+        act = model.activation(pre)                                        # (m, C)
+
+        if num_new == 1:
             grad_omega = g_out.transpose(0, 1) @ act
-            norms = grad_omega.norm(dim=0)
-            best_idx = int(torch.argmax(norms).item())
+            best_idx = int(torch.argmax(grad_omega.norm(dim=0)).item())
+            return (
+                alpha_bank[best_idx : best_idx + 1].detach(),
+                bias_bank[best_idx : best_idx + 1].detach(),
+            )
 
-        return alpha_bank[best_idx : best_idx + 1].detach(), bias_bank[best_idx : best_idx + 1].detach()
+        # Orthogonal Matching Pursuit (OMP)-style diverse selection on post-activations
+        # so multi-neuron proposals and omnibus probe banks span distinct nonlinear features.
+        c_total = int(act.shape[1])
+        act_res = act.clone()
+        chosen_indices: list[int] = []
+        used_mask = torch.zeros(c_total, dtype=torch.bool, device=device)
 
-    # Multi-neuron proposal (num_new > 1): SVD right singular vectors padded with random orthogonal directions.
-    chosen: list[torch.Tensor] = [
-        _normalize_rows(v.unsqueeze(0), scale, eps).squeeze(0)
-        for v in svd_dirs[:num_new]
-    ]
-    while len(chosen) < num_new:
-        w_extra = torch.randn((1, fan_in), generator=gen, dtype=dtype).to(device)
-        chosen.append(_normalize_rows(w_extra, scale, eps).squeeze(0))
-    alpha = torch.stack(chosen, dim=0)
-    bias = torch.zeros(num_new, device=device, dtype=dtype)
-    return alpha.detach(), bias.detach()
+        for _ in range(min(num_new, c_total)):
+            act_norms = act_res.norm(dim=0).clamp_min(eps)
+            grad_omega = g_out.transpose(0, 1) @ act_res
+            scores = grad_omega.norm(dim=0) / act_norms
+            scores = scores.masked_fill(used_mask, -1.0)
+            best_idx = int(torch.argmax(scores).item())
+            if float(scores[best_idx].item()) < 0.0:
+                break
+            chosen_indices.append(best_idx)
+            used_mask[best_idx] = True
+
+            # Orthogonalize remaining activation columns against the chosen feature.
+            e_col = act_res[:, best_idx]
+            e_norm = float(e_col.norm().item())
+            if e_norm > eps:
+                e_unit = e_col / e_norm
+                proj_coeffs = e_unit @ act_res
+                act_res = act_res - torch.outer(e_unit, proj_coeffs)
+
+    while len(chosen_indices) < num_new:
+        chosen_indices.append(len(chosen_indices) % int(alpha_bank.shape[0]))
+
+    idx_t = torch.tensor(chosen_indices, dtype=torch.long, device=device)
+    return alpha_bank[idx_t].detach(), bias_bank[idx_t].detach()
 
 
 def _propose_conv_layer(
@@ -251,46 +275,50 @@ def _propose_conv_layer(
         )
         return float(grad_omega.norm().item())
 
-    if num_new == 1:
-        candidates: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for v in svd_dirs[:2]:
-            for mult in (0.5, 1.0, 2.0):
-                w = _normalize_rows(v.unsqueeze(0), scale * mult, eps).squeeze(0)
-                candidates.append((w, torch.zeros((), device=device, dtype=dtype)))
-        if n_random_probes > 0:
-            rand_w = torch.randn((n_random_probes, patch_dim), generator=gen, dtype=dtype).to(device)
-            rand_w = _normalize_rows(rand_w, scale, eps)
-            rand_b = (0.25 * torch.randn((n_random_probes,), generator=gen, dtype=dtype)).to(device)
-            for idx in range(n_random_probes):
+    candidates: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for v in svd_dirs[: max(2, num_new)]:
+        for mult in (0.5, 1.0, 2.0):
+            w = _normalize_rows(v.unsqueeze(0), scale * mult, eps).squeeze(0)
+            candidates.append((w, torch.zeros((), device=device, dtype=dtype)))
+
+    n_rand_conv = max(int(n_random_probes), num_new * 3)
+    if n_rand_conv > 0:
+        for mult in (0.5, 1.0, 2.0):
+            n_m = max(2, (n_rand_conv + 2) // 3)
+            rand_w = torch.randn((n_m, patch_dim), generator=gen, dtype=dtype).to(device)
+            rand_w = _normalize_rows(rand_w, scale * mult, eps)
+            rand_b = (0.25 * torch.randn((n_m,), generator=gen, dtype=dtype)).to(device)
+            for idx in range(n_m):
                 candidates.append((rand_w[idx], rand_b[idx]))
 
-        best_score = -1.0
-        best_w = None
-        best_b = None
-        with torch.no_grad():
-            for w_cand, b_cand in candidates:
-                sc = _conv_candidate_grad_norm(w_cand, b_cand)
-                if sc > best_score:
-                    best_score = sc
-                    best_w = w_cand
-                    best_b = b_cand
+    scored: list[tuple[float, torch.Tensor, torch.Tensor]] = []
+    with torch.no_grad():
+        for w_cand, b_cand in candidates:
+            sc = _conv_candidate_grad_norm(w_cand, b_cand)
+            scored.append((sc, w_cand, b_cand))
+    scored.sort(key=lambda item: item[0], reverse=True)
 
-        if best_w is None or best_b is None:
-            w_fb = torch.randn((1, patch_dim), generator=gen, dtype=dtype).to(device)
-            best_w = _normalize_rows(w_fb, scale, eps).squeeze(0)
-            best_b = torch.zeros((), device=device, dtype=dtype)
-        return best_w.reshape(1, c_in, kH, kW).detach(), best_b.reshape(1).detach()
+    chosen_w: list[torch.Tensor] = []
+    chosen_b: list[torch.Tensor] = []
+    for _, w_cand, b_cand in scored:
+        w_unit = w_cand / w_cand.norm().clamp_min(eps)
+        too_close = any(
+            abs(float((w_unit * (prev / prev.norm().clamp_min(eps))).sum().item())) > 0.85
+            for prev in chosen_w
+        )
+        if not too_close:
+            chosen_w.append(w_cand)
+            chosen_b.append(b_cand)
+            if len(chosen_w) >= num_new:
+                break
 
-    # Multi-channel proposal (num_new > 1): combine top SVD filters + best random probes.
-    chosen: list[torch.Tensor] = [
-        _normalize_rows(v.unsqueeze(0), scale, eps).squeeze(0)
-        for v in svd_dirs[:num_new]
-    ]
-    while len(chosen) < num_new:
+    while len(chosen_w) < num_new:
         w_extra = torch.randn((1, patch_dim), generator=gen, dtype=dtype).to(device)
-        chosen.append(_normalize_rows(w_extra, scale, eps).squeeze(0))
-    alpha = torch.stack(chosen, dim=0).reshape(num_new, c_in, kH, kW)
-    bias = torch.zeros(num_new, device=device, dtype=dtype)
+        chosen_w.append(_normalize_rows(w_extra, scale, eps).squeeze(0))
+        chosen_b.append(torch.zeros((), device=device, dtype=dtype))
+
+    alpha = torch.stack(chosen_w, dim=0).reshape(num_new, c_in, kH, kW)
+    bias = torch.stack(chosen_b, dim=0)
     return alpha.detach(), bias.detach()
 
 
@@ -301,7 +329,7 @@ def propose_incoming_direction(
     rho: torch.Tensor,
     *,
     num_new: int = 1,
-    n_random_probes: int = 8,
+    n_random_probes: int = 24,
     seed: int = 0,
     eps: float = 1e-12,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -614,3 +642,39 @@ def evaluate_population_u_stat(
         )
     finally:
         model.train(was_training)
+
+
+def evaluate_omnibus_layer_u_stat(
+    model: GrowableModel,
+    layer_idx: int,
+    prop_x: torch.Tensor,
+    rho: torch.Tensor,
+    batch_pairs: Sequence[tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]],
+    loss_kind: LossKind = "mse",
+    *,
+    num_probe: int = 8,
+    seed: int = 0,
+) -> UStatResult:
+    """Omnibus block U-statistic test H_{0,l}: E[B_l(alpha_bank)^T r] == 0.
+
+    Proposes `num_probe` diverse multi-scale incoming directions on the proposal
+    batch `(prop_x, rho)` and evaluates the unbiased full order-2 U-statistic +
+    Arvesen/Efron-Stein jackknife Student-t across all `num_probe` probes
+    simultaneously on independent held-out `batch_pairs` (still K backwards total).
+    """
+    alpha_bank, bias_bank = propose_incoming_direction(
+        model,
+        layer_idx,
+        prop_x,
+        rho,
+        num_new=num_probe,
+        seed=seed,
+    )
+    return evaluate_population_u_stat(
+        model,
+        layer_idx,
+        alpha_bank,
+        bias_bank,
+        batch_pairs,
+        loss_kind=loss_kind,
+    )
