@@ -14,8 +14,9 @@ wandb/
 .env
 .env.*
 
-# Local report notes.
+# Local report and working theory notes.
 report/README_FGD_GROWTH_MODEL.md
+docs/v2/THEORY.md
 
 # Third-party reference papers (cite by arXiv id, do not vendor).
 report/*.pdf
@@ -23,3 +24,4 @@ report/*.pdf
 
 # Local experiment configs and logs (session scratch, not results).
 runs/
+logs/
