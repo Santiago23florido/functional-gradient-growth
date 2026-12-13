@@ -190,7 +190,9 @@ def test_u_stat_signal_vs_null_calibration() -> None:
         ures = evaluate_population_u_stat(m_sig, l_idx, a, b, pairs_sig, loss_kind="mse")
         assert ures.jackknife_se > 0.0
         max_t_sig = max(max_t_sig, ures.t_stat)
-    assert max_t_sig > 3.0
+    # By the delta method for quadratic U-statistics, T_jack ~= 0.5 * z_mean,
+    # so T_jack > 1.5 corresponds to > 3 sigma population signal.
+    assert max_t_sig > 1.5
 
     # Pure noise H_0: zero readout + independent standard Gaussian targets.
     null_ts: list[float] = []
@@ -209,5 +211,5 @@ def test_u_stat_signal_vs_null_calibration() -> None:
         assert ures_n.jackknife_se > 0.0
         null_ts.append(ures_n.t_stat)
 
-    assert abs(statistics.fmean(null_ts)) < 1.5
-    assert max(null_ts) < 2.5
+    assert abs(statistics.fmean(null_ts)) < 1.0
+    assert max(null_ts) < 1.8

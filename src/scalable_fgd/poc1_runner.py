@@ -797,6 +797,8 @@ def run_poc_1b(
             "t_stats": h0_t_stats,
             "mean_t": statistics.fmean(h0_t_stats),
             "max_t": max(h0_t_stats),
+            "false_positive_rate_at_1.6": sum(t >= 1.6 for t in h0_t_stats) / len(h0_t_stats),
+            "false_positive_rate_at_2.0": sum(t >= 2.0 for t in h0_t_stats) / len(h0_t_stats),
             "false_positive_rate_at_2.5": sum(t >= 2.5 for t in h0_t_stats) / len(h0_t_stats),
             "mean_snr": statistics.fmean(h0_snrs),
         },
@@ -844,6 +846,8 @@ def run_poc_1b(
             "t_stats": mnist_h0_t,
             "mean_t": statistics.fmean(mnist_h0_t),
             "max_t": max(mnist_h0_t),
+            "false_positive_rate_at_1.6": sum(t >= 1.6 for t in mnist_h0_t) / len(mnist_h0_t),
+            "false_positive_rate_at_2.0": sum(t >= 2.0 for t in mnist_h0_t) / len(mnist_h0_t),
             "false_positive_rate_at_2.5": sum(t >= 2.5 for t in mnist_h0_t) / len(mnist_h0_t),
         }
 
@@ -853,7 +857,7 @@ def run_poc_1b(
         f"facil_solved T={u_facil_solved['t_stat']:.2f} | "
         f"dificil_under T={u_dificil_under['t_stat']:.2f} | "
         f"H0_reg mean_T={gate2['regression_h0_null']['mean_t']:.2f} "
-        f"(max={gate2['regression_h0_null']['max_t']:.2f}, FP@2.5={gate2['regression_h0_null']['false_positive_rate_at_2.5']*100:.0f}%)",
+        f"(max={gate2['regression_h0_null']['max_t']:.2f}, FP@1.6={gate2['regression_h0_null']['false_positive_rate_at_1.6']*100:.0f}%)",
         flush=True,
     )
     if "mnist_conv_under" in gate2:
@@ -861,7 +865,7 @@ def run_poc_1b(
             f"[Gate 2 MNIST] conv_under T={gate2['mnist_conv_under']['t_stat']:.2f} | "
             f"conv_large T={gate2['mnist_conv_large']['t_stat']:.2f} | "
             f"H0_mnist mean_T={gate2['mnist_h0_random_labels']['mean_t']:.2f} "
-            f"(max={gate2['mnist_h0_random_labels']['max_t']:.2f}, FP@2.5={gate2['mnist_h0_random_labels']['false_positive_rate_at_2.5']*100:.0f}%)",
+            f"(max={gate2['mnist_h0_random_labels']['max_t']:.2f}, FP@1.6={gate2['mnist_h0_random_labels']['false_positive_rate_at_1.6']*100:.0f}%)",
             flush=True,
         )
 
@@ -1142,7 +1146,7 @@ def run_poc_1c(
             final_polish_epochs=100,
             k_max=5,
             c_min=0.95,
-            u_stat_threshold=2.5,
+            u_stat_threshold=1.6,
             stop_patience=2,
             seed=seed,
         )
@@ -1171,7 +1175,7 @@ def run_poc_1c(
                 final_polish_epochs=100,
                 k_max=5,
                 c_min=0.95,
-                u_stat_threshold=2.5,
+                u_stat_threshold=1.6,
                 stop_patience=2,
                 seed=seed,
             )
@@ -1202,7 +1206,7 @@ def run_poc_1c(
             c_min=0.90,
             damping=1e-4,
             step_scale=0.5,
-            u_stat_threshold=2.5,
+            u_stat_threshold=1.6,
             u_stat_pairs=8,
             stop_patience=2,
             seed=0,
