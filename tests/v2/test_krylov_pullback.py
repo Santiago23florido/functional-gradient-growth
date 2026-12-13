@@ -148,7 +148,8 @@ def test_lemma21_certified_descent_and_exact_rollback() -> None:
         assert pres.realized_descent > 0.0
         assert pres.certified_descent > 0.0
         assert pres.loss_after <= pres.loss_before - pres.certified_descent + 1e-5 * max(1.0, abs(pres.loss_before))
-        assert pres.pullback_defect <= 0.5 * (kres.cos2 ** 0.5) + 1e-6
+        assert pres.pullback_defect <= 0.5 + 1e-5
+        assert pres.certified_descent >= 0.1 * pres.eta_applied * kres.dot_rg - 1e-6
 
         # Verify actual model loss matches reported loss_after.
         with torch.no_grad():

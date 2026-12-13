@@ -34,7 +34,9 @@ from scalable_fgd.krylov import (
 from scalable_fgd.losses import (
     LossKind,
     functional_loss,
+    hilbert_inner,
     hilbert_norm,
+    hilbert_sq_norm,
     smoothness_constant,
 )
 
@@ -56,7 +58,8 @@ class AdaptiveDampingState:
     clean_shrink: float = 0.75
 
     def on_accept(self, backtracks: int, defect: float, cos_phi: float) -> None:
-        if backtracks == 0 and defect <= 0.25 * max(cos_phi, 1e-8):
+        del cos_phi
+        if backtracks == 0 and defect <= 0.25:
             self.damping = max(self.damping_min, self.damping * self.clean_shrink)
         elif backtracks >= 2:
             self.damping = min(self.damping_max, self.damping * self.backtrack_grow)
@@ -195,23 +198,33 @@ def apply_certified_pullback_step(
                     eta *= shrink_factor
                     continue
 
+                delta_f = f_trial - f0
                 f_lin = f0 - eta * krylov.velocity
                 r2 = f_trial - f_lin
                 r2_norm = hilbert_norm(r2)
-                delta = r2_norm / max(eta * g_norm, eps)
                 curv_est = (2.0 * r2_norm) / max(eta * eta, eps)
-                delta_bound = _evaluate_bound(
-                    eta, dot_rg, g_sq, cos_phi, delta, l_smooth
-                )
+
+                # Exact Hilbert L_s-smoothness upper bound (zero Cauchy-Schwarz slack):
+                #   L(f_{theta - eta u}) - L(f_theta) <= <r, Delta f>_B + 0.5 L_s ||Delta f||_B^2.
+                dot_r_df = float(hilbert_inner(krylov.residual, delta_f).item())
+                df_sq = float(hilbert_sq_norm(delta_f).item())
+                delta_bound = dot_r_df + 0.5 * l_smooth * df_sq
                 delta_realized = loss_trial - loss_before
 
-                # Lemma 2.1(1) holds mathematically up to float32 rounding.
+                # Exact directional pullback defect: fraction of first-order descent
+                # offset by nonlinear curvature <r, R_2(eta)>_B / (eta <r, g>_B).
+                dot_r_r2 = float(hilbert_inner(krylov.residual, r2).item())
+                delta_dir = max(dot_r_r2, 0.0) / max(eta * dot_rg, eps)
+
+                # Lemma 2.1(1') holds mathematically up to float32 rounding.
                 tol = 1e-5 * max(1.0, abs(loss_before))
                 bound_ok = delta_realized <= delta_bound + tol
-                defect_ok = delta <= tau_pull * cos_phi + 1e-7
-                descent_ok = (delta_bound < 0.0) if require_strict_bound else (delta_realized < 0.0)
+                defect_ok = delta_dir <= tau_pull + 1e-6
+                # Sufficient Hilbert decrease (Armijo c1 = 0.1 inside the exact upper bound).
+                armijo_rhs = -0.1 * eta * dot_rg
+                descent_ok = (delta_bound <= armijo_rhs) if require_strict_bound else (delta_realized < 0.0)
 
-                last_delta = delta
+                last_delta = delta_dir
                 last_r2_norm = r2_norm
                 last_curv = curv_est
                 last_loss_trial = loss_trial
@@ -227,7 +240,7 @@ def apply_certified_pullback_step(
                         bound_satisfied=bound_ok,
                         eta_func=eta_func,
                         eta_applied=eta,
-                        pullback_defect=delta,
+                        pullback_defect=delta_dir,
                         residual_r2_norm=r2_norm,
                         estimated_curvature=curv_est,
                         backtracks=attempt,
@@ -235,19 +248,14 @@ def apply_certified_pullback_step(
                         param_step_norm=eta * u_norm,
                     )
 
-                # Compute next step via 1-shot quadratic curvature + smoothness target.
-                eta_next = eta * shrink_factor
-                if not defect_ok and delta > eps:
-                    # Since delta(eta) ~ 0.5 * M_u * eta / ||g||, scaling by
-                    # (0.85 * tau_pull * cos_phi / delta) hits the defect budget in 1 shot.
-                    eta_curv = eta * (0.85 * tau_pull * cos_phi / delta)
-                    eta_next = min(eta_next, max(eta_curv, eta * 0.05))
-                elif delta_bound >= 0.0:
-                    # Exact minimizer of Delta_bound(eta) at current defect delta.
-                    num = max(1.0 - delta / max(cos_phi, eps), 0.1)
-                    den = (1.0 + delta) ** 2
-                    eta_opt = (num / den) * eta_func
-                    eta_next = min(eta_next, max(eta_opt, eta * 0.1))
+                # Safeguarded quadratic interpolation on exact upper bound h(eta) = delta_bound
+                # (Nocedal & Wright, 2006, Eq. 3.58), since h(0) = 0 and h'(0) = -<r, g>.
+                denom_q = 2.0 * (delta_bound + eta * dot_rg)
+                if denom_q > eps:
+                    eta_quad = (eta * eta * dot_rg) / denom_q
+                    eta_next = min(max(eta_quad, 0.1 * eta), shrink_factor * eta)
+                else:
+                    eta_next = eta * shrink_factor
 
                 if eta_next <= 1e-12:
                     break
