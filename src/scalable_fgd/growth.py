@@ -167,8 +167,10 @@ def _propose_linear_layer(
         act = model.activation(pre)                                        # (m, C)
 
         if num_new == 1:
+            act_norms = act.norm(dim=0).clamp_min(eps)
             grad_omega = g_out.transpose(0, 1) @ act
-            best_idx = int(torch.argmax(grad_omega.norm(dim=0)).item())
+            scores = grad_omega.norm(dim=0) / act_norms
+            best_idx = int(torch.argmax(scores).item())
             return (
                 alpha_bank[best_idx : best_idx + 1].detach(),
                 bias_bank[best_idx : best_idx + 1].detach(),
@@ -263,9 +265,11 @@ def _propose_conv_layer(
         h = model.activation(F.conv2d(a_in, w_4d, b_1d, padding=conv.padding))
         if is_last_conv:
             pooled = h.mean(dim=(-2, -1))  # (m, 1)
+            denom = float(pooled.norm().clamp_min(eps).item())
             grad_omega = g_out.transpose(0, 1) @ pooled  # (num_classes, 1)
-            return float(grad_omega.norm().item())
+            return float(grad_omega.norm().item()) / denom
         h_pool = F.avg_pool2d(h, kernel_size=2, stride=2)
+        denom = float(h_pool.norm().clamp_min(eps).item())
         nxt = model.convs[layer_idx + 1]
         grad_omega = conv2d_weight(
             h_pool,
@@ -273,7 +277,7 @@ def _propose_conv_layer(
             g_out,
             padding=nxt.padding,
         )
-        return float(grad_omega.norm().item())
+        return float(grad_omega.norm().item()) / denom
 
     candidates: list[tuple[torch.Tensor, torch.Tensor]] = []
     for v in svd_dirs[: max(2, num_new)]:
