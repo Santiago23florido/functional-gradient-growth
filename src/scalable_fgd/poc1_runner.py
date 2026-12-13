@@ -770,18 +770,19 @@ def run_poc_1b(
         m_d_small, dificil_splits.train_x, dificil_splits.train_y, dificil_splits.val_x, dificil_splits.val_y, "mse"
     )
 
-    # 2.3 Pure-noise H0 (10 trials): zero-mean independent Gaussian targets
+    # 2.3 Pure Bayes-noise H0 (10 trials): y = f_theta(x) + eps (nonzero weights everywhere!)
     h0_t_stats: list[float] = []
     h0_snrs: list[float] = []
     for trial in range(10):
         gen_n = torch.Generator(device="cpu").manual_seed(500 + trial)
-        y_tr_noise = torch.randn(smooth_splits.train_y.shape, generator=gen_n).to(device)
-        y_va_noise = torch.randn(smooth_splits.val_y.shape, generator=gen_n).to(device)
         m_null = GrowableMLP(4, (4, 4, 4), 1, activation="selu", seed=trial).to(device)
-        # Zero final readout so f(x) == 0 => residual r = -y_noise is pure zero-mean noise!
         with torch.no_grad():
-            m_null.layers[-1].weight.zero_()
-            m_null.layers[-1].bias.zero_()
+            y_tr_noise = m_null(smooth_splits.train_x) + torch.randn(
+                smooth_splits.train_y.shape, generator=gen_n
+            ).to(device)
+            y_va_noise = m_null(smooth_splits.val_x) + torch.randn(
+                smooth_splits.val_y.shape, generator=gen_n
+            ).to(device)
         u_null = _max_layer_t_stat(
             m_null, smooth_splits.train_x, y_tr_noise, smooth_splits.val_x, y_va_noise, "mse", seed=trial
         )
@@ -825,8 +826,11 @@ def run_poc_1b(
             m_c_big, prop_x, prop_y, mnist_conv.val_x, mnist_conv.val_y, "cross_entropy"
         )
 
-        # Random-label MNIST H0 (5 trials)
+        # Random-label MNIST H0 (5 trials): zero readout gives exact uniform
+        # softmax(0) = 1/10 (exact E[r|x] = 0), evaluated at the last conv layer
+        # where omega_new connects directly into head so gradients are strictly nonzero.
         mnist_h0_t: list[float] = []
+        last_conv_idx = 2
         for trial in range(5):
             gen_m = torch.Generator(device="cpu").manual_seed(900 + trial)
             r_tr = torch.randint(0, 10, (prop_x.shape[0],), generator=gen_m)
@@ -837,10 +841,17 @@ def run_poc_1b(
             with torch.no_grad():
                 m_c_null.head.weight.zero_()
                 m_c_null.head.bias.zero_()
-            u_cn = _max_layer_t_stat(
-                m_c_null, prop_x, y_tr_r, mnist_conv.val_x, y_va_r, "cross_entropy", seed=trial
+            kr_cn = krylov_functional_projection(
+                m_c_null, prop_x, y_tr_r, "cross_entropy", k_max=3, c_min=0.95
             )
-            mnist_h0_t.append(u_cn["t_stat"])
+            a_cn, b_cn = propose_incoming_direction(
+                m_c_null, last_conv_idx, prop_x, kr_cn.unexplained, num_new=1, seed=trial
+            )
+            pairs_cn = make_disjoint_pairs(mnist_conv.val_x, y_va_r, num_pairs=8, seed=trial)
+            u_cn = evaluate_population_u_stat(
+                m_c_null, last_conv_idx, a_cn, b_cn, pairs_cn, loss_kind="cross_entropy"
+            )
+            mnist_h0_t.append(u_cn.t_stat)
         gate2["mnist_h0_random_labels"] = {
             "num_trials": len(mnist_h0_t),
             "t_stats": mnist_h0_t,
