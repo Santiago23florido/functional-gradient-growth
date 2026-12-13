@@ -252,3 +252,19 @@ def test_adaptive_lm_damping_maintains_high_acceptance_and_descent() -> None:
 
     assert accepted / 30.0 >= 0.90
     assert loss_final < 0.25 * loss_init
+
+    # Regression check: increasing LM damping must genuinely contract ||eta_func * u||
+    # rather than exploding eta_func = <r, g> / (L_s ||g||^2).
+    k_lo = krylov_functional_projection(
+        model, x, y, "mse", k_max=5, damping=1e-3, preconditioner=precond, update_preconditioner=False
+    )
+    k_hi = krylov_functional_projection(
+        model, x, y, "mse", k_max=5, damping=100.0, preconditioner=precond, update_preconditioner=False
+    )
+    eta_lo = k_lo.dot_rg / (k_lo.g_sq_norm + k_lo.damping_quad)
+    eta_hi = k_hi.dot_rg / (k_hi.g_sq_norm + k_hi.damping_quad)
+    assert abs(eta_lo - 1.0) < 1e-3
+    assert abs(eta_hi - 1.0) < 1e-3
+    step_lo = eta_lo * (k_lo.u_sq_norm ** 0.5)
+    step_hi = eta_hi * (k_hi.u_sq_norm ** 0.5)
+    assert step_hi < 0.1 * step_lo

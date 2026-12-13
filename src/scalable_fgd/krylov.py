@@ -147,6 +147,7 @@ class KrylovResult:
     loss_value: float
     jvp_calls: int
     vjp_calls: int
+    damping_quad: float = 0.0
 
 
 def _param_dot(
@@ -181,6 +182,7 @@ def krylov_functional_projection(
     k_min: int = 1,
     damping: float = 0.0,
     preconditioner: JacobiPreconditioner | None = None,
+    update_preconditioner: bool = True,
     eps: float = 1e-12,
 ) -> KrylovResult:
     """Run up to `k_max` matrix-free (P)CGLS iterations on `min_u ||J u - r||_B^2 + damping <u, M u>`.
@@ -269,14 +271,16 @@ def krylov_functional_projection(
         m_inv: tuple[torch.Tensor, ...] | None = None
         if use_precond:
             assert preconditioner is not None
-            n_probes = preconditioner.init_probes if preconditioner.needs_init(names, params) else 1
-            sq_acc = tuple(torch.zeros_like(p) for p in params)
-            for _ in range(n_probes):
-                xi = preconditioner.sample_rademacher(r)
-                h = _apply_jt(xi, retain_graph=True)
-                sq_acc = tuple(acc + g_h * g_h for acc, g_h in zip(sq_acc, h))
-            sq_mean = tuple(acc / float(n_probes) for acc in sq_acc)
-            preconditioner.update(names, params, sq_mean)
+            needs_init = preconditioner.needs_init(names, params)
+            if update_preconditioner or needs_init:
+                n_probes = preconditioner.init_probes if needs_init else 1
+                sq_acc = tuple(torch.zeros_like(p) for p in params)
+                for _ in range(n_probes):
+                    xi = preconditioner.sample_rademacher(r)
+                    h = _apply_jt(xi, retain_graph=True)
+                    sq_acc = tuple(acc + g_h * g_h for acc, g_h in zip(sq_acc, h))
+                sq_mean = tuple(acc / float(n_probes) for acc in sq_acc)
+                preconditioner.update(names, params, sq_mean)
             m_diag, m_inv = preconditioner.get_diag_and_inv(names, params)
 
         # Initialize (P)CGLS: u_0 = 0, rho_0 = r, s_0 = J^T r, z_0 = M^{-1} s_0, p_0 = z_0.
@@ -363,6 +367,15 @@ def krylov_functional_projection(
         dot_rg = float(hilbert_inner(r, g).item())
         g_sq = float(hilbert_sq_norm(g).item())
         u_sq = float(_param_dot(u, u).item())
+        if damping > 0.0:
+            u_m_u = (
+                float(_param_dot(u, _param_mul(m_diag, u)).item())
+                if m_diag is not None
+                else u_sq
+            )
+            damping_quad = float(damping) * max(u_m_u, 0.0)
+        else:
+            damping_quad = 0.0
         cos2 = min(1.0, max(0.0, (dot_rg * dot_rg) / (r_sq * g_sq))) if (g_sq > eps and dot_rg > 0.0) else 0.0
         rayleigh = g_sq / u_sq if u_sq > eps else 0.0
     finally:
@@ -385,4 +398,5 @@ def krylov_functional_projection(
         loss_value=loss_val,
         jvp_calls=jvp_calls,
         vjp_calls=vjp_calls,
+        damping_quad=damping_quad,
     )

@@ -51,11 +51,11 @@ class AdaptiveDampingState:
     """
 
     damping: float = 1e-2
-    damping_min: float = 1e-5
-    damping_max: float = 1e2
-    reject_grow: float = 3.5
-    backtrack_grow: float = 1.4
-    clean_shrink: float = 0.75
+    damping_min: float = 1e-6
+    damping_max: float = 1e5
+    reject_grow: float = 4.0
+    backtrack_grow: float = 1.5
+    clean_shrink: float = 0.7
 
     def on_accept(self, backtracks: int, defect: float, cos_phi: float) -> None:
         del cos_phi
@@ -163,7 +163,12 @@ def apply_certified_pullback_step(
             param_step_norm=0.0,
         )
 
-    eta_func = dot_rg / (l_smooth * g_sq)
+    # Exact Levenberg-Marquardt / Hilbert trust-region initial step:
+    #   eta_LM = <r, g> / (L_s ||g||_B^2 + lambda <u, M u>).
+    # Reduces to <r, g> / (L_s ||g||^2) when lambda = 0, equals 1.0 for damped MSE
+    # (since exact PCGLS satisfies <r, g> = ||g||^2 + lambda <u, M u>), and ensures
+    # raising lambda genuinely contracts ||eta u|| instead of cancelling LM damping.
+    eta_func = dot_rg / (l_smooth * g_sq + max(krylov.damping_quad, 0.0))
     eta = step_scale * eta_func
     if max_param_step is not None and max_param_step > 0.0:
         eta = min(eta, max_param_step / u_norm)
@@ -195,7 +200,7 @@ def apply_certified_pullback_step(
                 loss_trial = float(loss_trial_t.item())
 
                 if not (torch.isfinite(loss_trial_t) and torch.isfinite(f_trial).all()):
-                    eta *= shrink_factor
+                    eta *= 0.2
                     continue
 
                 delta_f = f_trial - f0
@@ -329,7 +334,6 @@ def step_certified_pcgls(
     last_pres: PullbackStepResult | None = None
     for attempt in range(max_damping_retries + 1):
         # Only update the preconditioner on the first attempt of a batch; retries reuse M_t.
-        cur_precond = preconditioner if attempt == 0 else preconditioner
         kres = krylov_functional_projection(
             model,
             x,
@@ -339,7 +343,8 @@ def step_certified_pcgls(
             k_min=k_min,
             c_min=c_min,
             damping=damping_state.damping,
-            preconditioner=cur_precond,
+            preconditioner=preconditioner,
+            update_preconditioner=(attempt == 0),
         )
         pres = apply_certified_pullback_step(
             model,

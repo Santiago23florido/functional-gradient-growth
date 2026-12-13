@@ -1,7 +1,7 @@
-"""PoC 1.7 validation suite: Clean Unified O(P) PCGLS (k=5) + Exact Kernel U-Stat.
+"""PoC 1.8 validation suite: Unified O(P) LM-PCGLS + Exact Kernel U-Stat.
 
 Zero dataset-specific switches in the algorithm:
-  - Training: Jacobi-PCGLS (k <= 5) + Exact Hilbert L_s-smoothness pullback + LM damping
+  - Training: Jacobi-PCGLS + Exact LM-Hilbert Pullback (eta_LM = <r,g>/(L_s||g||^2 + lam<u,Mu>))
   - Growth location: Krylov-orthogonal additive score Delta A_l(alpha) on rho = r - P_{Q_k} r
   - Budget-free stopping: single universal exact multi-scale RBF kernel U-statistic (forward-only)
 """
@@ -319,10 +319,10 @@ def run_poc_1a(
 
     # 1A.1 smooth_sin N=1024 fixed 4-16-16-16-1 (641p), 3 seeds.
     smooth_res: dict[str, Any] = {}
-    for label, n_steps, adapt in (
-        ("pcgls_k5_lm_600", 600, True),
-        ("pcgls_k5_lm_2400", 2400, True),
-        ("pcgls_k5_fixed_2400", 2400, False),
+    for label, k_m, n_steps in (
+        ("pcgls_k5_lm_1200", 5, 1200),
+        ("pcgls_k5_lm_2400", 5, 2400),
+        ("pcgls_k8_lm_1200", 8, 1200),
     ):
         runs = []
         for seed in (0, 1, 2):
@@ -334,10 +334,10 @@ def run_poc_1a(
                     "mse",
                     num_epochs=n_steps,
                     batch_size=int(smooth_splits.train_x.shape[0]),
-                    k_max=5,
+                    k_max=k_m,
                     c_min=0.95,
                     damping=1e-2,
-                    adaptive_damping=adapt,
+                    adaptive_damping=True,
                     precond_mode="jacobi_diag",
                     step_scale=1.0,
                     seed=seed,
@@ -809,7 +809,7 @@ def run_poc_1c(
 
     results: dict[str, Any] = {}
 
-    # 1C.1a smooth_sin budgeted 600p (4 seeds 0..3, k=5) vs v1 CAGE-NAS 0.9575±0.0038
+    # 1C.1a smooth_sin budgeted 600p (4 seeds 0..3, k=5, 1 neuron/event) vs v1 CAGE-NAS 0.9575±0.0038
     budgeted_runs = []
     for seed in (0, 1, 2, 3):
         m = GrowableMLP(4, (2, 2, 2), 1, activation="selu", seed=seed).to(device)
@@ -818,12 +818,12 @@ def run_poc_1c(
             smooth_splits,
             "mse",
             param_budget=600,
-            max_growth_events=25,
-            num_new_per_growth=2,
-            epochs_per_round=35,
+            max_growth_events=45,
+            num_new_per_growth=1,
+            epochs_per_round=20,
             max_bursts_per_round=2,
             stall_rel_tol=0.03,
-            final_polish_epochs=1500,
+            final_polish_epochs=1200,
             k_max=5,
             u_stat_threshold=None,
             seed=seed,
@@ -846,7 +846,7 @@ def run_poc_1c(
         flush=True,
     )
 
-    # 1C.1b smooth_sin budget-free (exact kernel U-stat, k=5)
+    # 1C.1b smooth_sin budget-free (exact kernel U-stat, k=5, 1 neuron/event)
     bf_runs = []
     for seed in (0, 1, 2, 3):
         m = GrowableMLP(4, (2, 2, 2), 1, activation="selu", seed=seed).to(device)
@@ -855,12 +855,12 @@ def run_poc_1c(
             smooth_splits,
             "mse",
             param_budget=900,
-            max_growth_events=30,
-            num_new_per_growth=2,
-            epochs_per_round=35,
+            max_growth_events=50,
+            num_new_per_growth=1,
+            epochs_per_round=20,
             max_bursts_per_round=2,
             stall_rel_tol=0.03,
-            final_polish_epochs=1200,
+            final_polish_epochs=1000,
             k_max=5,
             u_stat_threshold=1.6,
             kernel_effect_tol=2e-5,
@@ -871,7 +871,8 @@ def run_poc_1c(
         print(
             f"[1C.1 smooth_sin budget-free s={seed}] {r['start_arch']}->{r['final_arch']} "
             f"({r['params']}p, stop={r['stop_reason']}) | test_acc={r['test_acc']:.4f} "
-            f"| test_mse={r['test_loss']:.5f} | {r['wall_seconds']:.2f}s",
+            f"| test_mse={r['test_loss']:.5f} | tr_mse={r['train_loss']:.5f} "
+            f"| acc_rate={r['accept_rate']*100:.1f}% | {r['wall_seconds']:.2f}s",
             flush=True,
         )
     results["smooth_sin_budget_free"] = _aggregate_seed_runs(bf_runs)
@@ -886,12 +887,12 @@ def run_poc_1c(
                 sp,
                 "mse",
                 param_budget=900,
-                max_growth_events=30,
-                num_new_per_growth=2,
-                epochs_per_round=35,
+                max_growth_events=50,
+                num_new_per_growth=1,
+                epochs_per_round=20,
                 max_bursts_per_round=2,
                 stall_rel_tol=0.03,
-                final_polish_epochs=1000,
+                final_polish_epochs=800,
                 k_max=5,
                 u_stat_threshold=1.6,
                 kernel_effect_tol=2e-5,
@@ -902,7 +903,8 @@ def run_poc_1c(
             print(
                 f"[1C.2 {preset_name:12s} s={seed}] {r['start_arch']}->{r['final_arch']} "
                 f"({r['params']:4d}p, stop={r['stop_reason']}) | test_acc={r['test_acc']:.4f} "
-                f"| test_mse={r['test_loss']:.5f} | {r['wall_seconds']:.2f}s",
+                f"| test_mse={r['test_loss']:.5f} | tr_mse={r['train_loss']:.5f} "
+                f"| acc_rate={r['accept_rate']*100:.1f}% | {r['wall_seconds']:.2f}s",
                 flush=True,
             )
         results[f"{preset_name}_budget_free"] = _aggregate_seed_runs(runs)
@@ -972,7 +974,7 @@ def _git_metadata() -> dict[str, str]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Scalable O(P) Unified PCGLS PoC 1.7")
+    parser = argparse.ArgumentParser(description="Run Scalable O(P) Unified LM-PCGLS PoC 1.8")
     parser.add_argument("--output-dir", type=Path, default=Path("results/v2/poc1"))
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--device", type=str, default="auto")
@@ -986,7 +988,7 @@ def main() -> None:
         torch.cuda.manual_seed_all(0)
 
     print(
-        f"=== Scalable FGD v2 PoC 1.7 (Unified k=5 PCGLS + Exact Kernel U-Stat) "
+        f"=== Scalable FGD v2 PoC 1.8 (Exact LM-Hilbert PCGLS + Exact Kernel U-Stat) "
         f"| device={device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'}) "
         f"| torch={torch.__version__} ===",
         flush=True,
@@ -1022,7 +1024,7 @@ def main() -> None:
 
     summary = {
         "meta": {
-            "suite": "poc1_7_unified_k5_exact_kernel",
+            "suite": "poc1_8_exact_lm_hilbert_exact_kernel",
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "hostname": platform.node(),
             "python": platform.python_version(),
@@ -1041,7 +1043,7 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     out_path = args.output_dir / "poc1_summary.json"
     out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print(f"\n=== PoC 1.7 finished in {total_wall:.1f}s -> saved {out_path} ===", flush=True)
+    print(f"\n=== PoC 1.8 finished in {total_wall:.1f}s -> saved {out_path} ===", flush=True)
 
 
 if __name__ == "__main__":
