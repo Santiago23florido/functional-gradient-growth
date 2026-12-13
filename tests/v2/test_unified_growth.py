@@ -188,6 +188,7 @@ def test_u_stat_signal_vs_null_calibration() -> None:
     for l_idx in range(m_sig.growable_layer_count):
         a, b = propose_incoming_direction(m_sig, l_idx, dificil.train_x, kr_sig.unexplained, num_new=1, seed=l_idx)
         ures = evaluate_population_u_stat(m_sig, l_idx, a, b, pairs_sig, loss_kind="mse")
+        assert ures.jackknife_se > 0.0
         max_t_sig = max(max_t_sig, ures.t_stat)
     assert max_t_sig > 3.0
 
@@ -205,6 +206,8 @@ def test_u_stat_signal_vs_null_calibration() -> None:
         a, b = propose_incoming_direction(m_null, 0, dificil.train_x, kr_n.unexplained, num_new=1, seed=trial)
         pairs_n = make_disjoint_pairs(dificil.val_x, y_va, num_pairs=8, seed=trial)
         ures_n = evaluate_population_u_stat(m_null, 0, a, b, pairs_n, loss_kind="mse")
+        assert ures_n.jackknife_se > 0.0
         null_ts.append(ures_n.t_stat)
 
     assert abs(statistics.fmean(null_ts)) < 1.5
+    assert max(null_ts) < 2.5

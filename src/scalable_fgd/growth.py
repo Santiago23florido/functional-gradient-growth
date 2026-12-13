@@ -56,14 +56,16 @@ class ExpansionCandidateScore:
 
 @dataclass(frozen=True)
 class UStatResult:
-    """Unbiased population expansion energy and disjoint-pair Student-t test."""
+    """Unbiased population expansion energy and jackknife Student-t test (Theorem 3.1)."""
 
     layer_idx: int
     num_pairs: int
     pair_mean: float
     pair_std: float
-    t_stat: float
+    pair_t_stat: float
     u_stat_full: float
+    jackknife_se: float
+    t_stat: float
     avg_grad_sq_norm: float
     snr: float
     pair_values: tuple[float, ...]
@@ -529,6 +531,7 @@ def evaluate_population_u_stat(
             return grad_full[:, old_w:new_w].detach()
 
         pair_vals: list[float] = []
+        chunk_grads: list[torch.Tensor] = []
         sum_g: torch.Tensor | None = None
         sum_g_sq = 0.0
         k_total = 2 * num_pairs
@@ -538,6 +541,8 @@ def evaluate_population_u_stat(
             gb = _grad_omega(xb, yb)
             z_j = float((ga * gb).sum().item())
             pair_vals.append(z_j)
+            chunk_grads.append(ga)
+            chunk_grads.append(gb)
 
             if sum_g is None:
                 sum_g = ga + gb
@@ -551,26 +556,58 @@ def evaluate_population_u_stat(
         pair_std = float(z_tensor.std(unbiased=True).item())
 
         if pair_std > eps * max(1.0, abs(pair_mean)):
-            t_stat = pair_mean / (pair_std / math.sqrt(float(num_pairs)))
+            pair_t_stat = pair_mean / (pair_std / math.sqrt(float(num_pairs)))
         elif pair_mean > 0.0:
-            t_stat = 1e6
+            pair_t_stat = 1e6
         elif pair_mean < 0.0:
+            pair_t_stat = -1e6
+        else:
+            pair_t_stat = 0.0
+
+        sum_g_sq_norm = float((sum_g * sum_g).sum().item())
+        num_full = sum_g_sq_norm - sum_g_sq
+        u_stat_full = num_full / float(k_total * (k_total - 1))
+        avg_grad_sq = sum_g_sq / float(k_total)
+        snr = u_stat_full / max(avg_grad_sq, eps)
+
+        # Arvesen (1969) / Efron-Stein (1981) leave-one-out jackknife variance
+        # for the full order-2 U-statistic U_K: exact O(K) computation using
+        #   U_{(-a)} = ((||S||^2 - Q) - 2 <G_a, S - G_a>) / ((K-1)(K-2)).
+        # Strictly conservative (never downward-biased) under H_0 (mu = 0),
+        # consistent under H_1 (mu != 0), with ~(K-1)x lower noise variance than
+        # disjoint pairs at the same held-out sample budget.
+        denom_loo = float((k_total - 1) * (k_total - 2))
+        u_loo_vals: list[float] = []
+        for g_a in chunk_grads:
+            g_a_sq = float((g_a * g_a).sum().item())
+            dot_a_rest = float((g_a * sum_g).sum().item()) - g_a_sq
+            u_loo_vals.append((num_full - 2.0 * dot_a_rest) / denom_loo)
+
+        u_loo_t = torch.tensor(u_loo_vals, dtype=torch.float64)
+        u_loo_mean = float(u_loo_t.mean().item())
+        var_jack = ((k_total - 1.0) / float(k_total)) * float(
+            ((u_loo_t - u_loo_mean) ** 2).sum().item()
+        )
+        jackknife_se = math.sqrt(max(var_jack, 0.0))
+
+        if jackknife_se > eps * max(1.0, abs(u_stat_full)):
+            t_stat = u_stat_full / jackknife_se
+        elif u_stat_full > 0.0:
+            t_stat = 1e6
+        elif u_stat_full < 0.0:
             t_stat = -1e6
         else:
             t_stat = 0.0
-
-        sum_g_sq_norm = float((sum_g * sum_g).sum().item())
-        u_stat_full = (sum_g_sq_norm - sum_g_sq) / float(k_total * (k_total - 1))
-        avg_grad_sq = sum_g_sq / float(k_total)
-        snr = u_stat_full / max(avg_grad_sq, eps)
 
         return UStatResult(
             layer_idx=layer_idx,
             num_pairs=num_pairs,
             pair_mean=pair_mean,
             pair_std=pair_std,
-            t_stat=t_stat,
+            pair_t_stat=pair_t_stat,
             u_stat_full=u_stat_full,
+            jackknife_se=jackknife_se,
+            t_stat=t_stat,
             avg_grad_sq_norm=avg_grad_sq,
             snr=snr,
             pair_values=tuple(pair_vals),

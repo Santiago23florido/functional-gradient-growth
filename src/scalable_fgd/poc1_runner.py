@@ -736,7 +736,9 @@ def run_poc_1b(
         return {
             "best_layer": best_u.layer_idx,
             "t_stat": best_u.t_stat,
+            "pair_t_stat": best_u.pair_t_stat,
             "u_stat_full": best_u.u_stat_full,
+            "jackknife_se": best_u.jackknife_se,
             "avg_grad_sq_norm": best_u.avg_grad_sq_norm,
             "snr": best_u.snr,
             "delta_alignment": best_delta,
