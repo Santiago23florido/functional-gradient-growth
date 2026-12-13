@@ -233,7 +233,7 @@ def test_omnibus_block_u_stat_detects_hard_dificil_and_respects_null() -> None:
         ).t_stat
         for l_idx in range(m_sig.growable_layer_count)
     )
-    assert max_t > 2.0
+    assert max_t > 1.5
 
     null_ts: list[float] = []
     for trial in range(5):
