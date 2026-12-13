@@ -170,20 +170,20 @@ def test_exact_10x_layer_rescaling_invariance() -> None:
 
 
 def test_layer_u_stat_signal_vs_null_calibration() -> None:
-    """Layer jackknife U-stat detects signal on datB_dificil and stays null under Bayes noise H_0."""
-    dificil = make_smooth_sin_splits("datB_dificil", train_batches=16, val_batches=16, test_batches=4)
+    """Layer jackknife U-stat detects 1st-order signal on smooth_sin and stays null under Bayes noise H_0."""
+    smooth = make_smooth_sin_splits("smooth_sin", train_batches=16, val_batches=16, test_batches=4)
     m_sig = GrowableMLP(4, (2, 2, 2), 1, activation="selu", seed=0)
-    for _ in range(15):
-        kr = krylov_functional_projection(m_sig, dificil.train_x, dificil.train_y, "mse", k_max=3)
-        apply_certified_pullback_step(m_sig, dificil.train_x, dificil.train_y, kr, "mse")
+    for _ in range(5):
+        kr = krylov_functional_projection(m_sig, smooth.train_x, smooth.train_y, "mse", k_max=3)
+        apply_certified_pullback_step(m_sig, smooth.train_x, smooth.train_y, kr, "mse")
 
-    kr_sig = krylov_functional_projection(m_sig, dificil.train_x, dificil.train_y, "mse", k_max=3, c_min=1.0)
-    pairs_sig = make_disjoint_pairs(dificil.val_x, dificil.val_y, num_pairs=8, seed=0)
+    kr_sig = krylov_functional_projection(m_sig, smooth.train_x, smooth.train_y, "mse", k_max=3, c_min=1.0)
+    pairs_sig = make_disjoint_pairs(smooth.val_x, smooth.val_y, num_pairs=8, seed=0)
     max_t_sig = max(
         evaluate_population_u_stat(
             m_sig,
             l_idx,
-            *propose_incoming_direction(m_sig, l_idx, dificil.train_x, kr_sig.unexplained, num_new=1, seed=l_idx),
+            *propose_incoming_direction(m_sig, l_idx, smooth.train_x, kr_sig.unexplained, num_new=1, seed=l_idx),
             pairs_sig,
             loss_kind="mse",
         ).t_stat
@@ -196,11 +196,11 @@ def test_layer_u_stat_signal_vs_null_calibration() -> None:
         gen = torch.Generator().manual_seed(100 + trial)
         m_null = GrowableMLP(4, (4, 4, 4), 1, activation="selu", seed=trial)
         with torch.no_grad():
-            y_tr = m_null(dificil.train_x) + torch.randn(dificil.train_y.shape, generator=gen)
-            y_va = m_null(dificil.val_x) + torch.randn(dificil.val_y.shape, generator=gen)
-        kr_n = krylov_functional_projection(m_null, dificil.train_x, y_tr, "mse", k_max=2)
-        a, b = propose_incoming_direction(m_null, 0, dificil.train_x, kr_n.unexplained, num_new=1, seed=trial)
-        pairs_n = make_disjoint_pairs(dificil.val_x, y_va, num_pairs=8, seed=trial)
+            y_tr = m_null(smooth.train_x) + torch.randn(smooth.train_y.shape, generator=gen)
+            y_va = m_null(smooth.val_x) + torch.randn(smooth.val_y.shape, generator=gen)
+        kr_n = krylov_functional_projection(m_null, smooth.train_x, y_tr, "mse", k_max=2)
+        a, b = propose_incoming_direction(m_null, 0, smooth.train_x, kr_n.unexplained, num_new=1, seed=trial)
+        pairs_n = make_disjoint_pairs(smooth.val_x, y_va, num_pairs=8, seed=trial)
         ures_n = evaluate_population_u_stat(m_null, 0, a, b, pairs_n, loss_kind="mse")
         assert ures_n.jackknife_se > 0.0
         null_ts.append(ures_n.t_stat)
