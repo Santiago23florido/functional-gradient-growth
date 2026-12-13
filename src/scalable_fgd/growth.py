@@ -1,17 +1,15 @@
-"""Unified Krylov-orthogonal structural growth and unbiased U-statistic stopping.
+"""Unified Krylov-orthogonal structural growth (Lemma 2.2) & exact kernel U-stat stopping.
 
-Implements:
-1. `propose_incoming_direction`: O(P) local hook-based GradMax SVD + nonlinear
-   probe screening on the exact Krylov-orthogonal unexplained residual
-   `rho = r - P_{Q_k} r` (supports both `GrowableMLP` and `GrowableConvNet`).
+Three compact, architecture-agnostic O(P) primitives (zero dataset switches):
+1. `propose_incoming_direction`: local hook-based SVD + multi-scale probe ranking
+   targeting the exact Krylov-orthogonal unexplained residual `rho = r - P_{Q_k} r`.
 2. `score_orthogonal_expansion`: exact scale-invariant additive alignment score
-   (Lemma 2.2):
-       Delta A_l(alpha) = ||B_l(alpha)^T rho||_F^4 / (||r||_B^2 ||g_{new,perp}||_B^2)
-   satisfying the exact unification identity:
-       cos^2(P_{span(Q_k, g_new)} r, r) = cos^2(Q_k) + Delta A_l(alpha).
-3. `evaluate_population_u_stat`: unbiased order-2 U-statistic and strictly
-   disjoint-pair Student-t statistic T_l (Theorem 3.1) on held-out mini-batch
-   pairs for budget-free stopping.
+       Delta A_l(alpha) = ||v_perp||_F^2 / (||r||_B^2 ||g_hat_perp||_B^2)
+   satisfying cos^2(P_{span(Q_k, g_new)} r, r) = cos^2(Q_k) + Delta A_l(alpha).
+3. `evaluate_kernel_residual_u_stat`: single universal forward-only stopping test
+   for H_0: E[r(x) | x] == 0 via exact multi-scale Gaussian RBF kernel order-2
+   U-statistic (Gretton et al., 2012) with Arvesen (1969) / Efron-Stein (1981)
+   leave-one-out jackknife variance.
 """
 
 from __future__ import annotations
@@ -56,7 +54,7 @@ class ExpansionCandidateScore:
 
 @dataclass(frozen=True)
 class UStatResult:
-    """Unbiased population expansion energy and jackknife Student-t test (Theorem 3.1)."""
+    """Unbiased order-2 U-statistic and Arvesen/Efron-Stein jackknife Student-t test."""
 
     layer_idx: int
     num_pairs: int
@@ -71,6 +69,20 @@ class UStatResult:
     pair_values: tuple[float, ...]
 
 
+@dataclass(frozen=True)
+class KernelUStatResult:
+    """Exact multi-scale RBF kernel functional residual U-statistic (forward-only)."""
+
+    num_chunks: int
+    num_samples: int
+    u_stat_full: float
+    jackknife_se: float
+    t_stat: float
+    residual_sq_norm: float
+    effect_size: float
+    snr: float
+
+
 def _outgoing_param_name(model: GrowableModel, layer_idx: int) -> str:
     if isinstance(model, GrowableMLP):
         return f"layers.{layer_idx + 1}.weight"
@@ -83,17 +95,12 @@ def _outgoing_param_name(model: GrowableModel, layer_idx: int) -> str:
 
 def _layer_weight_scale(layer: nn.Module) -> float:
     weight = layer.weight.detach()
-    flat = weight.reshape(weight.shape[0], -1)
-    norms = flat.norm(dim=1)
-    if norms.numel() == 0:
-        return 1.0
-    med = float(norms.median().item())
-    return max(med, 0.5)
+    norms = weight.reshape(weight.shape[0], -1).norm(dim=1)
+    return max(float(norms.median().item()), 0.5) if norms.numel() > 0 else 1.0
 
 
 def _normalize_rows(mat: torch.Tensor, scale: float, eps: float = 1e-12) -> torch.Tensor:
-    norms = mat.norm(dim=-1, keepdim=True).clamp_min(eps)
-    return (mat / norms) * scale
+    return (mat / mat.norm(dim=-1, keepdim=True).clamp_min(eps)) * scale
 
 
 def _propose_linear_layer(
@@ -106,13 +113,12 @@ def _propose_linear_layer(
     seed: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Propose diverse multi-scale `(alpha, bias)` for `GrowableMLP.layers[layer_idx]`."""
+    """Propose incoming `(alpha, bias)` for `GrowableMLP.layers[layer_idx]`."""
     in_layer = model.layers[layer_idx]
     fan_in = int(in_layer.in_features)
-    device = a_in.device
-    dtype = a_in.dtype
+    device, dtype = a_in.device, a_in.dtype
     scale = _layer_weight_scale(in_layer)
-    scale_mults = (0.5, 1.0, 2.0, 4.0)
+    scale_mults = (0.5, 1.0, 2.0)
 
     # GradMax cross-covariance M = g_out^T a_in in R^{fan_out x fan_in}.
     m_mat = g_out.transpose(0, 1) @ a_in
@@ -120,92 +126,59 @@ def _propose_linear_layer(
     if torch.isfinite(m_mat).all() and float(m_mat.norm().item()) > eps:
         try:
             _, svals, vh = torch.linalg.svd(m_mat, full_matrices=False)
-            for idx in range(min(int(vh.shape[0]), max(num_new, 4))):
+            for idx in range(min(int(vh.shape[0]), max(num_new, 3))):
                 if float(svals[idx].item()) > eps:
                     svd_dirs.append(vh[idx].detach())
         except RuntimeError:
             pass
 
     gen = torch.Generator(device="cpu").manual_seed(int(seed) + 97 * (layer_idx + 1))
-
-    # Build a rich multi-scale candidate bank (SVD directions + multi-scale nonlinear probes).
-    cand_alphas: list[torch.Tensor] = []
-    cand_biases: list[torch.Tensor] = []
+    cand_w: list[torch.Tensor] = []
+    cand_b: list[torch.Tensor] = []
 
     for v in svd_dirs[: max(2, num_new)]:
         for mult in scale_mults:
             w = _normalize_rows(v.unsqueeze(0), scale * mult, eps).squeeze(0)
-            cand_alphas.append(w)
-            cand_biases.append(torch.zeros((), device=device, dtype=dtype))
-            proj = a_in @ w
-            med_proj = float(proj.median().item())
-            cand_alphas.append(w.clone())
-            cand_biases.append(torch.tensor(-med_proj, device=device, dtype=dtype))
+            cand_w.append(w)
+            cand_b.append(torch.zeros((), device=device, dtype=dtype))
 
-    total_rand = max(int(n_random_probes), num_new * 4)
-    if total_rand > 0:
-        n_per_scale = max(2, (total_rand + len(scale_mults) - 1) // len(scale_mults))
-        for mult in scale_mults:
-            rand_w = torch.randn((n_per_scale, fan_in), generator=gen, dtype=dtype).to(device)
-            rand_w = _normalize_rows(rand_w, scale * mult, eps)
-            projs = a_in @ rand_w.transpose(0, 1)
-            q_idx = torch.randint(0, max(1, a_in.shape[0]), (n_per_scale,), generator=gen)
-            rand_b = -projs[q_idx.to(device), torch.arange(n_per_scale, device=device)]
-            for idx in range(n_per_scale):
-                cand_alphas.append(rand_w[idx])
-                cand_biases.append(rand_b[idx])
+    n_rand = max(int(n_random_probes), num_new * 3)
+    per_scale = max(2, (n_rand + len(scale_mults) - 1) // len(scale_mults))
+    for mult in scale_mults:
+        rw = _normalize_rows(
+            torch.randn((per_scale, fan_in), generator=gen, dtype=dtype).to(device),
+            scale * mult,
+            eps,
+        )
+        projs = a_in @ rw.transpose(0, 1)
+        q_idx = torch.randint(0, max(1, a_in.shape[0]), (per_scale,), generator=gen).to(device)
+        rb = -projs[q_idx, torch.arange(per_scale, device=device)]
+        for i in range(per_scale):
+            cand_w.append(rw[i])
+            cand_b.append(rb[i])
 
-    if not cand_alphas:
-        w_fb = torch.randn((num_new, fan_in), generator=gen, dtype=dtype).to(device)
-        return _normalize_rows(w_fb, scale, eps), torch.zeros(num_new, device=device, dtype=dtype)
-
-    alpha_bank = torch.stack(cand_alphas, dim=0)  # (C, fan_in)
-    bias_bank = torch.stack(cand_biases, dim=0)   # (C,)
+    alpha_bank = torch.stack(cand_w, dim=0)
+    bias_bank = torch.stack(cand_b, dim=0)
 
     with torch.no_grad():
-        pre = a_in @ alpha_bank.transpose(0, 1) + bias_bank.unsqueeze(0)  # (m, C)
-        act = model.activation(pre)                                        # (m, C)
-
-        if num_new == 1:
-            act_norms = act.norm(dim=0).clamp_min(eps)
-            grad_omega = g_out.transpose(0, 1) @ act
-            scores = grad_omega.norm(dim=0) / act_norms
-            best_idx = int(torch.argmax(scores).item())
-            return (
-                alpha_bank[best_idx : best_idx + 1].detach(),
-                bias_bank[best_idx : best_idx + 1].detach(),
-            )
-
-        # Orthogonal Matching Pursuit (OMP)-style diverse selection on post-activations
-        # so multi-neuron proposals and omnibus probe banks span distinct nonlinear features.
-        c_total = int(act.shape[1])
+        act = model.activation(a_in @ alpha_bank.transpose(0, 1) + bias_bank.unsqueeze(0))
         act_res = act.clone()
-        chosen_indices: list[int] = []
-        used_mask = torch.zeros(c_total, dtype=torch.bool, device=device)
+        chosen: list[int] = []
+        used = torch.zeros(act.shape[1], dtype=torch.bool, device=device)
+        for _ in range(min(num_new, int(act.shape[1]))):
+            norms = act_res.norm(dim=0).clamp_min(eps)
+            scores = (g_out.transpose(0, 1) @ act_res).norm(dim=0) / norms
+            scores = scores.masked_fill(used, -1.0)
+            best = int(torch.argmax(scores).item())
+            chosen.append(best)
+            used[best] = True
+            e = act_res[:, best]
+            e_n = float(e.norm().item())
+            if e_n > eps:
+                e_u = e / e_n
+                act_res = act_res - torch.outer(e_u, e_u @ act_res)
 
-        for _ in range(min(num_new, c_total)):
-            act_norms = act_res.norm(dim=0).clamp_min(eps)
-            grad_omega = g_out.transpose(0, 1) @ act_res
-            scores = grad_omega.norm(dim=0) / act_norms
-            scores = scores.masked_fill(used_mask, -1.0)
-            best_idx = int(torch.argmax(scores).item())
-            if float(scores[best_idx].item()) < 0.0:
-                break
-            chosen_indices.append(best_idx)
-            used_mask[best_idx] = True
-
-            # Orthogonalize remaining activation columns against the chosen feature.
-            e_col = act_res[:, best_idx]
-            e_norm = float(e_col.norm().item())
-            if e_norm > eps:
-                e_unit = e_col / e_norm
-                proj_coeffs = e_unit @ act_res
-                act_res = act_res - torch.outer(e_unit, proj_coeffs)
-
-    while len(chosen_indices) < num_new:
-        chosen_indices.append(len(chosen_indices) % int(alpha_bank.shape[0]))
-
-    idx_t = torch.tensor(chosen_indices, dtype=torch.long, device=device)
+    idx_t = torch.tensor(chosen, dtype=torch.long, device=device)
     return alpha_bank[idx_t].detach(), bias_bank[idx_t].detach()
 
 
@@ -219,33 +192,29 @@ def _propose_conv_layer(
     seed: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Propose `(alpha, bias)` for `GrowableConvNet.convs[layer_idx]` using `a_in` and `g_out`."""
+    """Propose incoming `(alpha, bias)` for `GrowableConvNet.convs[layer_idx]`."""
     conv = model.convs[layer_idx]
     c_in = int(conv.in_channels)
     kH, kW = conv.kernel_size
     patch_dim = c_in * kH * kW
-    device = a_in.device
-    dtype = a_in.dtype
+    device, dtype = a_in.device, a_in.dtype
     scale = _layer_weight_scale(conv)
     is_last_conv = layer_idx == len(model.convs) - 1
 
-    # Build GradMax linear cross-covariance M in R^{c_out_next x (c_in * kH * kW)}.
     with torch.no_grad():
         if is_last_conv:
-            # Global average pooling maps (m, c_new, H, W) -> (m, c_new), feeding head.
-            patches = F.unfold(a_in, kernel_size=conv.kernel_size, padding=conv.padding)
-            patches_mean = patches.mean(dim=-1)  # (m, patch_dim)
-            m_mat = g_out.transpose(0, 1) @ patches_mean
+            patches = F.unfold(a_in, kernel_size=conv.kernel_size, padding=conv.padding).mean(dim=-1)
+            m_mat = g_out.transpose(0, 1) @ patches
         else:
-            # Average pooling commutes linearly with conv2d; align spatial grid with g_out.
             a_pool = F.avg_pool2d(a_in, kernel_size=2, stride=2)
             patches = F.unfold(a_pool, kernel_size=conv.kernel_size, padding=conv.padding)
-            m_batch, c_nxt, h2, w2 = g_out.shape
-            g_flat = g_out.reshape(m_batch, c_nxt, h2 * w2)
-            if patches.shape[-1] == g_flat.shape[-1]:
-                m_mat = torch.einsum("mcn,mdn->cd", g_flat, patches)
-            else:
-                m_mat = g_flat.mean(dim=-1).transpose(0, 1) @ patches.mean(dim=-1)
+            m_b, c_nxt, h2, w2 = g_out.shape
+            g_flat = g_out.reshape(m_b, c_nxt, h2 * w2)
+            m_mat = (
+                torch.einsum("mcn,mdn->cd", g_flat, patches)
+                if patches.shape[-1] == g_flat.shape[-1]
+                else g_flat.mean(dim=-1).transpose(0, 1) @ patches.mean(dim=-1)
+            )
 
     svd_dirs: list[torch.Tensor] = []
     if torch.isfinite(m_mat).all() and float(m_mat.norm().item()) > eps:
@@ -259,71 +228,45 @@ def _propose_conv_layer(
 
     gen = torch.Generator(device="cpu").manual_seed(int(seed) + 131 * (layer_idx + 1))
 
-    def _conv_candidate_grad_norm(w_flat: torch.Tensor, b_scalar: torch.Tensor) -> float:
-        w_4d = w_flat.reshape(1, c_in, kH, kW)
-        b_1d = b_scalar.reshape(1)
-        h = model.activation(F.conv2d(a_in, w_4d, b_1d, padding=conv.padding))
+    def _conv_score(w_flat: torch.Tensor, b_scalar: torch.Tensor) -> float:
+        h = model.activation(F.conv2d(a_in, w_flat.reshape(1, c_in, kH, kW), b_scalar.reshape(1), padding=conv.padding))
         if is_last_conv:
-            pooled = h.mean(dim=(-2, -1))  # (m, 1)
-            denom = float(pooled.norm().clamp_min(eps).item())
-            grad_omega = g_out.transpose(0, 1) @ pooled  # (num_classes, 1)
-            return float(grad_omega.norm().item()) / denom
+            pooled = h.mean(dim=(-2, -1))
+            return float((g_out.transpose(0, 1) @ pooled).norm().item()) / float(pooled.norm().clamp_min(eps).item())
         h_pool = F.avg_pool2d(h, kernel_size=2, stride=2)
-        denom = float(h_pool.norm().clamp_min(eps).item())
         nxt = model.convs[layer_idx + 1]
-        grad_omega = conv2d_weight(
-            h_pool,
-            (int(nxt.out_channels), 1, nxt.kernel_size[0], nxt.kernel_size[1]),
-            g_out,
-            padding=nxt.padding,
-        )
-        return float(grad_omega.norm().item()) / denom
+        grad_w = conv2d_weight(h_pool, (int(nxt.out_channels), 1, nxt.kernel_size[0], nxt.kernel_size[1]), g_out, padding=nxt.padding)
+        return float(grad_w.norm().item()) / float(h_pool.norm().clamp_min(eps).item())
 
     candidates: list[tuple[torch.Tensor, torch.Tensor]] = []
     for v in svd_dirs[: max(2, num_new)]:
         for mult in (0.5, 1.0, 2.0):
-            w = _normalize_rows(v.unsqueeze(0), scale * mult, eps).squeeze(0)
-            candidates.append((w, torch.zeros((), device=device, dtype=dtype)))
+            candidates.append((_normalize_rows(v.unsqueeze(0), scale * mult, eps).squeeze(0), torch.zeros((), device=device, dtype=dtype)))
 
-    n_rand_conv = max(int(n_random_probes), num_new * 3)
-    if n_rand_conv > 0:
-        for mult in (0.5, 1.0, 2.0):
-            n_m = max(2, (n_rand_conv + 2) // 3)
-            rand_w = torch.randn((n_m, patch_dim), generator=gen, dtype=dtype).to(device)
-            rand_w = _normalize_rows(rand_w, scale * mult, eps)
-            rand_b = (0.25 * torch.randn((n_m,), generator=gen, dtype=dtype)).to(device)
-            for idx in range(n_m):
-                candidates.append((rand_w[idx], rand_b[idx]))
+    n_rand = min(12, max(int(n_random_probes), num_new * 2))
+    rw = _normalize_rows(torch.randn((n_rand, patch_dim), generator=gen, dtype=dtype).to(device), scale, eps)
+    rb = (0.25 * torch.randn((n_rand,), generator=gen, dtype=dtype)).to(device)
+    for i in range(n_rand):
+        candidates.append((rw[i], rb[i]))
 
-    scored: list[tuple[float, torch.Tensor, torch.Tensor]] = []
     with torch.no_grad():
-        for w_cand, b_cand in candidates:
-            sc = _conv_candidate_grad_norm(w_cand, b_cand)
-            scored.append((sc, w_cand, b_cand))
-    scored.sort(key=lambda item: item[0], reverse=True)
+        scored = sorted(((_conv_score(w, b), w, b) for w, b in candidates), key=lambda t: t[0], reverse=True)
 
     chosen_w: list[torch.Tensor] = []
     chosen_b: list[torch.Tensor] = []
-    for _, w_cand, b_cand in scored:
-        w_unit = w_cand / w_cand.norm().clamp_min(eps)
-        too_close = any(
-            abs(float((w_unit * (prev / prev.norm().clamp_min(eps))).sum().item())) > 0.85
-            for prev in chosen_w
-        )
-        if not too_close:
-            chosen_w.append(w_cand)
-            chosen_b.append(b_cand)
+    for _, w, b in scored:
+        wu = w / w.norm().clamp_min(eps)
+        if not any(abs(float((wu * (p / p.norm().clamp_min(eps))).sum().item())) > 0.85 for p in chosen_w):
+            chosen_w.append(w)
+            chosen_b.append(b)
             if len(chosen_w) >= num_new:
                 break
 
     while len(chosen_w) < num_new:
-        w_extra = torch.randn((1, patch_dim), generator=gen, dtype=dtype).to(device)
-        chosen_w.append(_normalize_rows(w_extra, scale, eps).squeeze(0))
+        chosen_w.append(_normalize_rows(torch.randn((1, patch_dim), generator=gen, dtype=dtype).to(device), scale, eps).squeeze(0))
         chosen_b.append(torch.zeros((), device=device, dtype=dtype))
 
-    alpha = torch.stack(chosen_w, dim=0).reshape(num_new, c_in, kH, kW)
-    bias = torch.stack(chosen_b, dim=0)
-    return alpha.detach(), bias.detach()
+    return torch.stack(chosen_w, dim=0).reshape(num_new, c_in, kH, kW).detach(), torch.stack(chosen_b, dim=0).detach()
 
 
 def propose_incoming_direction(
@@ -333,16 +276,13 @@ def propose_incoming_direction(
     rho: torch.Tensor,
     *,
     num_new: int = 1,
-    n_random_probes: int = 24,
+    n_random_probes: int = 12,
     seed: int = 0,
     eps: float = 1e-12,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Propose incoming `(alpha, bias)` for `layer_idx` targeting unexplained residual `rho`.
-
-    Uses a single forward + backward hook pass (O(P) time and memory).
-    """
+    """Propose incoming `(alpha, bias)` for `layer_idx` targeting unexplained residual `rho`."""
     if not 0 <= layer_idx < model.growable_layer_count:
-        raise IndexError(f"Invalid layer_idx {layer_idx} for {model.growable_layer_count} growable layers")
+        raise IndexError(f"Invalid layer_idx {layer_idx}")
     if num_new < 1:
         raise ValueError(f"num_new must be >= 1, got {num_new}")
 
@@ -351,41 +291,24 @@ def propose_incoming_direction(
     m = max(1, int(x.shape[0]))
     captured: dict[str, torch.Tensor] = {}
 
-    def _in_fwd_hook(_mod: nn.Module, inp: tuple[torch.Tensor, ...], _out: torch.Tensor) -> None:
-        captured["a_in"] = inp[0].detach()
-
-    def _out_fwd_hook(_mod: nn.Module, _inp: tuple[torch.Tensor, ...], out_t: torch.Tensor) -> None:
-        captured["z_out"] = out_t
-
+    h_in = in_layer.register_forward_hook(lambda _m, inp, _o: captured.__setitem__("a_in", inp[0].detach()))
+    h_out = out_layer.register_forward_hook(lambda _m, _i, out_t: captured.__setitem__("z_out", out_t))
     was_training = model.training
     model.eval()
-    h_in = in_layer.register_forward_hook(_in_fwd_hook)
-    h_out = out_layer.register_forward_hook(_out_fwd_hook)
     try:
         out = model(x)
-        z_out = captured["z_out"]
-        # Exact d<rho, f(x)>_B / d(z_out) without relying on full_backward_hook.
         g_out = torch.autograd.grad(
-            out,
-            (z_out,),
-            grad_outputs=rho.detach() / float(m),
-            retain_graph=False,
+            out, (captured["z_out"],), grad_outputs=rho.detach() / float(m), retain_graph=False
         )[0].detach()
     finally:
         h_in.remove()
         h_out.remove()
         model.train(was_training)
 
-    a_in = captured["a_in"]
-
     if isinstance(model, GrowableMLP):
-        return _propose_linear_layer(
-            model, layer_idx, a_in, g_out, num_new, n_random_probes, seed, eps
-        )
+        return _propose_linear_layer(model, layer_idx, captured["a_in"], g_out, num_new, n_random_probes, seed, eps)
     if isinstance(model, GrowableConvNet):
-        return _propose_conv_layer(
-            model, layer_idx, a_in, g_out, num_new, n_random_probes, seed, eps
-        )
+        return _propose_conv_layer(model, layer_idx, captured["a_in"], g_out, num_new, n_random_probes, seed, eps)
     raise TypeError(f"Unsupported growable model type: {type(model).__name__}")
 
 
@@ -401,17 +324,7 @@ def score_orthogonal_expansion(
     *,
     eps: float = 1e-12,
 ) -> ExpansionCandidateScore:
-    """Compute the exact scale-invariant Krylov-orthogonal alignment gain Delta A_l(alpha).
-
-    Evaluates:
-      1. v_{new,perp} = B_l(alpha)^T rho   (1 backward on expanded clone, omega_new = 0)
-      2. g_new        = B_l(alpha) v_perp  (1 JVP wrt ONLY omega_new)
-      3. g_{new,perp} = g_new - Q_k (Q_k^T g_new)  (exact MGS orthogonalization in H_B)
-      4. Delta A_l    = ||v_{new,perp}||_F^4 / (||r||_B^2 ||g_{new,perp}||_B^2)
-
-    Satisfies the exact additive identity:
-      cos^2(P_{span(Q_k, g_new)} r, r) = cos^2(P_{Q_k} r, r) + Delta A_l(alpha).
-    """
+    """Compute exact scale-invariant Krylov-orthogonal alignment gain Delta A_l(alpha)."""
     m = max(1, int(x.shape[0]))
     inv_m = 1.0 / float(m)
     r_sq = float(hilbert_sq_norm(r.detach()).item())
@@ -427,28 +340,17 @@ def score_orthogonal_expansion(
         num_new = new_w - old_w
         param_cost = model.layer_parameter_cost(layer_idx, num_new=num_new)
 
-        out_layer = expanded.outgoing_layer(layer_idx)
-        out_weight = out_layer.weight
+        out_weight = expanded.outgoing_layer(layer_idx).weight
         out_weight_name = _outgoing_param_name(expanded, layer_idx)
-
         out_exp = expanded(x)
         max_pres_err = float((out_exp.detach() - base_out).abs().max().item())
 
-        grad_rho_full = torch.autograd.grad(
-            out_exp,
-            (out_weight,),
-            grad_outputs=rho.detach() * inv_m,
-            retain_graph=True,
-        )[0]
-        v_perp = grad_rho_full[:, old_w:new_w].detach()
-
-        grad_r_full = torch.autograd.grad(
-            out_exp,
-            (out_weight,),
-            grad_outputs=r.detach() * inv_m,
-            retain_graph=False,
-        )[0]
-        v_raw = grad_r_full[:, old_w:new_w].detach()
+        v_perp = torch.autograd.grad(
+            out_exp, (out_weight,), grad_outputs=rho.detach() * inv_m, retain_graph=True
+        )[0][:, old_w:new_w].detach()
+        v_raw = torch.autograd.grad(
+            out_exp, (out_weight,), grad_outputs=r.detach() * inv_m, retain_graph=False
+        )[0][:, old_w:new_w].detach()
 
         v_perp_sq = float((v_perp * v_perp).sum().item())
         v_perp_norm = math.sqrt(max(v_perp_sq, 0.0))
@@ -456,22 +358,10 @@ def score_orthogonal_expansion(
 
         if v_perp_sq <= 1e-30 or r_sq <= eps:
             return ExpansionCandidateScore(
-                layer_idx=layer_idx,
-                num_new=num_new,
-                delta_alignment=0.0,
-                raw_gradmax_norm=v_raw_norm,
-                perp_grad_norm=v_perp_norm,
-                g_new_sq_norm=0.0,
-                g_perp_sq_norm=0.0,
-                orthogonality_ratio=0.0,
-                param_cost=param_cost,
-                score_per_param=0.0,
-                max_func_preservation_err=max_pres_err,
+                layer_idx, num_new, 0.0, v_raw_norm, v_perp_norm, 0.0, 0.0, 0.0, param_cost, 0.0, max_pres_err
             )
 
-        # Single JVP strictly wrt the newly inserted outgoing weights omega_new,
-        # using unit-norm direction v_hat = v_perp / ||v_perp||_F to prevent
-        # float32 ||B_l||^4 underflow in deep ConvNets.
+        # Unit-normalized JVP strictly wrt omega_new (prevents ||B_l||^4 underflow).
         v_hat = v_perp / v_perp_norm
         named_params = tuple((n, p) for n, p in expanded.named_parameters() if p.requires_grad)
         primal_dict = {n: p.detach() for n, p in named_params}
@@ -483,30 +373,26 @@ def score_orthogonal_expansion(
                 t[:, old_w:new_w].copy_(v_hat)
             tangent_dict[n] = t
 
-        def _f_exp(state: dict[str, torch.Tensor]) -> torch.Tensor:
-            return functional_call(expanded, {**state, **buffers}, (x,))
-
-        _, g_hat_new = jvp(_f_exp, (primal_dict,), (tangent_dict,))
+        _, g_hat_new = jvp(
+            lambda st: functional_call(expanded, {**st, **buffers}, (x,)),
+            (primal_dict,),
+            (tangent_dict,),
+        )
         g_hat_new = g_hat_new.detach()
         g_hat_new_sq = float(hilbert_sq_norm(g_hat_new).item())
 
-        # Double-pass Modified Gram-Schmidt orthogonalization against Krylov basis Q_k.
         g_hat_perp = g_hat_new.clone()
         if basis_Q.ndim >= 2 and basis_Q.shape[0] > 0:
             for _ in range(2):
                 for j in range(basis_Q.shape[0]):
                     q_j = basis_Q[j]
-                    coeff = hilbert_inner(g_hat_perp, q_j)
-                    g_hat_perp = g_hat_perp - coeff * q_j
+                    g_hat_perp = g_hat_perp - hilbert_inner(g_hat_perp, q_j) * q_j
 
         g_hat_perp_sq = float(hilbert_sq_norm(g_hat_perp).item())
         orth_ratio = (g_hat_perp_sq / g_hat_new_sq) if g_hat_new_sq > 1e-30 else 0.0
 
         if g_hat_perp_sq > 1e-30 and g_hat_perp_sq > 1e-10 * max(g_hat_new_sq, 1e-30):
-            # Exact additive alignment gain:
-            #   ||v_perp||^4 / (||r||^2 ||B_l v_perp,perp||^2) == ||v_perp||^2 / (||r||^2 ||g_hat_perp||^2).
-            delta_align = v_perp_sq / (r_sq * g_hat_perp_sq)
-            delta_align = min(1.0, max(0.0, delta_align))
+            delta_align = min(1.0, max(0.0, v_perp_sq / (r_sq * g_hat_perp_sq)))
         else:
             delta_align = 0.0
 
@@ -527,95 +413,45 @@ def score_orthogonal_expansion(
         model.train(was_training)
 
 
-@dataclass(frozen=True)
-class FunctionalUStatResult:
-    """Architecture-agnostic RFF functional residual U-statistic (Theorem 3.1 + Rahimi-Recht)."""
-
-    num_pairs: int
-    num_features: int
-    u_stat_full: float
-    jackknife_se: float
-    t_stat: float
-    pair_t_stat: float
-    residual_sq_norm: float
-    effect_size: float
-    snr: float
-
-
-def _u_stat_from_chunks(
-    chunk_grads: Sequence[torch.Tensor],
+def _jackknife_u_stat_from_gram(
+    gram_k: torch.Tensor,
     *,
     eps: float = 1e-15,
-) -> tuple[float, float, float, float, float, float, float, tuple[float, ...]]:
-    """Shared Hoeffding (1948) / Arvesen (1969) / Efron-Stein (1981) order-2 U-stat engine."""
-    k_total = len(chunk_grads)
-    if k_total < 4 or k_total % 2 != 0:
-        raise ValueError(f"Expected an even number >= 4 of disjoint chunks, got {k_total}")
-    num_pairs = k_total // 2
+) -> tuple[float, float, float, float]:
+    """Exact Arvesen (1969) / Efron-Stein (1981) full order-2 U-stat from K x K chunk Gram matrix.
 
-    pair_vals: list[float] = []
-    sum_g: torch.Tensor | None = None
-    sum_g_sq = 0.0
-    for j in range(num_pairs):
-        ga = chunk_grads[2 * j]
-        gb = chunk_grads[2 * j + 1]
-        pair_vals.append(float((ga * gb).sum().item()))
-        sum_g = (ga + gb) if sum_g is None else (sum_g + ga + gb)
-        sum_g_sq += float((ga * ga).sum().item()) + float((gb * gb).sum().item())
+    `gram_k[a, b] = <mu_a, mu_b>` where mu_1, ..., mu_K are i.i.d. chunk embeddings.
+    Returns `(u_stat_full, jackknife_se, t_stat, snr)`.
+    """
+    k_total = int(gram_k.shape[0])
+    if k_total < 4:
+        raise ValueError(f"Need at least 4 disjoint chunks, got {k_total}")
+    gram = gram_k.to(dtype=torch.float64)
+    diag = torch.diagonal(gram)
+    total_sum = float(gram.sum().item())
+    diag_sum = float(diag.sum().item())
+    off_sum = total_sum - diag_sum
+    u_full = off_sum / float(k_total * (k_total - 1))
+    avg_diag = diag_sum / float(k_total)
+    snr = u_full / max(avg_diag, eps)
 
-    assert sum_g is not None
-    z_tensor = torch.tensor(pair_vals, dtype=torch.float64)
-    pair_mean = float(z_tensor.mean().item())
-    pair_std = float(z_tensor.std(unbiased=True).item())
+    # Leave-one-out U_{(-a)} removes row a and col a from the symmetric Gram matrix.
+    row_off = gram.sum(dim=1) - diag
+    u_loo = (off_sum - 2.0 * row_off) / float((k_total - 1) * (k_total - 2))
+    u_loo_mean = u_loo.mean()
+    var_jack = ((k_total - 1.0) / float(k_total)) * float(((u_loo - u_loo_mean) ** 2).sum().item())
+    jack_se = math.sqrt(max(var_jack, 0.0))
 
-    if pair_std > eps * max(1.0, abs(pair_mean)):
-        pair_t_stat = pair_mean / (pair_std / math.sqrt(float(num_pairs)))
-    elif pair_mean > 0.0:
-        pair_t_stat = 1e6
-    elif pair_mean < 0.0:
-        pair_t_stat = -1e6
-    else:
-        pair_t_stat = 0.0
-
-    sum_g_sq_norm = float((sum_g * sum_g).sum().item())
-    num_full = sum_g_sq_norm - sum_g_sq
-    u_stat_full = num_full / float(k_total * (k_total - 1))
-    avg_grad_sq = sum_g_sq / float(k_total)
-    snr = u_stat_full / max(avg_grad_sq, eps)
-
-    denom_loo = float((k_total - 1) * (k_total - 2))
-    u_loo_vals: list[float] = []
-    for g_a in chunk_grads:
-        g_a_sq = float((g_a * g_a).sum().item())
-        dot_a_rest = float((g_a * sum_g).sum().item()) - g_a_sq
-        u_loo_vals.append((num_full - 2.0 * dot_a_rest) / denom_loo)
-
-    u_loo_t = torch.tensor(u_loo_vals, dtype=torch.float64)
-    u_loo_mean = float(u_loo_t.mean().item())
-    var_jack = ((k_total - 1.0) / float(k_total)) * float(
-        ((u_loo_t - u_loo_mean) ** 2).sum().item()
-    )
-    jackknife_se = math.sqrt(max(var_jack, 0.0))
-
-    if jackknife_se > eps * max(1.0, abs(u_stat_full)):
-        t_stat = u_stat_full / jackknife_se
-    elif u_stat_full > 0.0:
+    if jack_se > eps * max(1.0, abs(u_full)):
+        t_stat = u_full / jack_se
+    elif u_full > 0.0:
         t_stat = 1e6
-    elif u_stat_full < 0.0:
+    elif u_full < 0.0:
         t_stat = -1e6
     else:
         t_stat = 0.0
 
-    return (
-        pair_mean,
-        pair_std,
-        pair_t_stat,
-        u_stat_full,
-        jackknife_se,
-        t_stat,
-        avg_grad_sq,
-        tuple(pair_vals),
-    )
+    return u_full, jack_se, t_stat, snr
 
 
 def evaluate_population_u_stat(
@@ -628,15 +464,10 @@ def evaluate_population_u_stat(
     *,
     eps: float = 1e-15,
 ) -> UStatResult:
-    """Evaluate unbiased order-2 U-statistic and disjoint-pair Student-t test (Theorem 3.1).
-
-    `batch_pairs` must contain `M >= 2` disjoint pairs `((x_a, y_a), (x_b, y_b))`
-    of held-out / i.i.d. mini-batches independent of the proposal batch used to
-    construct `(alpha, bias)`.
-    """
+    """Layer-specific unbiased order-2 U-statistic on held-out mini-batch pairs."""
     num_pairs = len(batch_pairs)
     if num_pairs < 2:
-        raise ValueError(f"evaluate_population_u_stat requires at least 2 disjoint pairs, got {num_pairs}")
+        raise ValueError(f"Need at least 2 disjoint pairs, got {num_pairs}")
 
     was_training = model.training
     model.eval()
@@ -648,178 +479,127 @@ def evaluate_population_u_stat(
         def _grad_omega(xb: torch.Tensor, yb: torch.Tensor) -> torch.Tensor:
             out = expanded(xb)
             r_b = functional_gradient(out.detach(), yb, loss_kind).detach()
-            m_b = max(1, int(xb.shape[0]))
             grad_full = torch.autograd.grad(
-                out,
-                (out_weight,),
-                grad_outputs=r_b / float(m_b),
-                retain_graph=False,
+                out, (out_weight,), grad_outputs=r_b / float(max(1, xb.shape[0])), retain_graph=False
             )[0]
-            return grad_full[:, old_w:new_w].detach()
+            return grad_full[:, old_w:new_w].detach().reshape(-1)
 
-        chunk_grads: list[torch.Tensor] = []
+        vecs: list[torch.Tensor] = []
+        pair_vals: list[float] = []
         for (xa, ya), (xb, yb) in batch_pairs:
-            chunk_grads.append(_grad_omega(xa, ya))
-            chunk_grads.append(_grad_omega(xb, yb))
+            ga, gb = _grad_omega(xa, ya), _grad_omega(xb, yb)
+            vecs.extend((ga, gb))
+            pair_vals.append(float((ga * gb).sum().item()))
 
-        (
-            pair_mean,
-            pair_std,
-            pair_t_stat,
-            u_stat_full,
-            jackknife_se,
-            t_stat,
-            avg_grad_sq,
-            pair_vals,
-        ) = _u_stat_from_chunks(chunk_grads, eps=eps)
-        snr = u_stat_full / max(avg_grad_sq, eps)
+        mat = torch.stack(vecs, dim=0).to(dtype=torch.float64)
+        gram_k = mat @ mat.transpose(0, 1)
+        u_full, jack_se, t_stat, snr = _jackknife_u_stat_from_gram(gram_k, eps=eps)
+        avg_grad_sq = float(torch.diagonal(gram_k).mean().item())
+
+        z_t = torch.tensor(pair_vals, dtype=torch.float64)
+        pair_mean = float(z_t.mean().item())
+        pair_std = float(z_t.std(unbiased=True).item())
+        pair_t = (
+            pair_mean / (pair_std / math.sqrt(float(num_pairs)))
+            if pair_std > eps * max(1.0, abs(pair_mean))
+            else (1e6 if pair_mean > 0.0 else (-1e6 if pair_mean < 0.0 else 0.0))
+        )
 
         return UStatResult(
             layer_idx=layer_idx,
             num_pairs=num_pairs,
             pair_mean=pair_mean,
             pair_std=pair_std,
-            pair_t_stat=pair_t_stat,
-            u_stat_full=u_stat_full,
-            jackknife_se=jackknife_se,
+            pair_t_stat=pair_t,
+            u_stat_full=u_full,
+            jackknife_se=jack_se,
             t_stat=t_stat,
             avg_grad_sq_norm=avg_grad_sq,
             snr=snr,
-            pair_values=pair_vals,
+            pair_values=tuple(pair_vals),
         )
     finally:
         model.train(was_training)
 
 
 @torch.no_grad()
-def evaluate_functional_residual_u_stat(
+def evaluate_kernel_residual_u_stat(
     model: nn.Module,
-    batch_pairs: Sequence[tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]],
+    val_x: torch.Tensor,
+    val_y: torch.Tensor,
     loss_kind: LossKind = "mse",
     *,
-    num_features: int = 128,
+    num_chunks: int = 16,
+    max_samples: int = 2048,
     bandwidth_mults: Sequence[float] = (0.25, 0.5, 1.0, 2.0),
     ref_residual_sq_norm: float | None = None,
     seed: int = 0,
     eps: float = 1e-15,
-) -> FunctionalUStatResult:
-    """Architecture-agnostic RFF functional conditional-moment U-statistic test.
+) -> KernelUStatResult:
+    """Universal forward-only exact multi-scale RBF kernel U-statistic for H_0: E[r(x)|x] == 0.
 
-    Tests H_0: E[r(x) | x] == 0 directly in H_D using multi-scale Random Fourier
-    Features phi(x) (Rahimi & Recht, 2007; Gretton et al., 2012) and the exact
-    order-2 jackknife U-statistic (Arvesen, 1969; Efron & Stein, 1981).
-
-    Cost is strictly O(N * D) forward-only (zero backward passes). Unlike
-    first-order omega_new=0 probes, this cannot be attenuated by narrow
-    downstream architectural bottlenecks.
+    Computes the exact RKHS chunk Gram matrix:
+        A_{a,b} = (1 / (m_a m_b)) sum_{i in C_a, j in C_b} k(x_i, x_j) <r_i, r_j>
+    with zero random-feature approximation noise, zero backward passes, and zero
+    dataset-specific switches (Gretton et al., 2012; Arvesen, 1969; Efron & Stein, 1981).
     """
-    num_pairs = len(batch_pairs)
-    if num_pairs < 2:
-        raise ValueError(f"Need at least 2 disjoint pairs, got {num_pairs}")
+    n_total = int(val_x.shape[0])
+    n_use = min(n_total, int(max_samples))
+    n_use = (n_use // int(num_chunks)) * int(num_chunks)
+    if n_use < 4 * int(num_chunks):
+        raise ValueError(f"Validation set too small ({n_total}) for {num_chunks} chunks.")
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 4242)
+    perm = torch.randperm(n_total, generator=gen)[:n_use].to(val_x.device)
+    x_sub = val_x[perm]
+    y_sub = val_y[perm]
 
     was_training = model.training
     model.eval()
     try:
-        chunks: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for a, b in batch_pairs:
-            chunks.append(a)
-            chunks.append(b)
+        out = model(x_sub)
+        r = functional_gradient(out, y_sub, loss_kind)
+        res_sq_norm = float(hilbert_sq_norm(r).item())
 
-        flat_xs = [xb.reshape(xb.shape[0], -1) for xb, _ in chunks]
-        all_x = torch.cat(flat_xs, dim=0)
-        device = all_x.device
-        dtype = all_x.dtype
-        in_dim = int(all_x.shape[1])
+        x_flat = x_sub.reshape(n_use, -1).float()
+        x_mean = x_flat.mean(dim=0, keepdim=True)
+        x_std = x_flat.std(dim=0, keepdim=True).clamp_min(1e-6)
+        z = (x_flat - x_mean) / x_std
+        in_dim = float(z.shape[1])
 
-        x_mean = all_x.mean(dim=0, keepdim=True)
-        x_std = all_x.std(dim=0, keepdim=True).clamp_min(1e-6)
-
-        # Deterministic multi-scale RFF basis independent of labels y.
-        gen = torch.Generator(device="cpu").manual_seed(int(seed) + 4242)
-        n_scales = max(1, len(bandwidth_mults))
-        per_scale = max(4, int(num_features) // n_scales)
-        w_parts: list[torch.Tensor] = []
+        # Exact pairwise squared Euclidean distances and multi-scale Gaussian RBF kernel.
+        sq_dists = torch.cdist(z, z, p=2.0).pow(2)
+        k_mat = torch.zeros_like(sq_dists)
         for mult in bandwidth_mults:
-            gamma = max(float(mult) * math.sqrt(float(in_dim)), 1e-6)
-            w_parts.append(torch.randn((in_dim, per_scale), generator=gen, dtype=dtype) / gamma)
-        w_rff = torch.cat(w_parts, dim=1).to(device)
-        d_eff = int(w_rff.shape[1])
-        b_rff = (2.0 * math.pi * torch.rand((1, d_eff), generator=gen, dtype=dtype)).to(device)
-        norm_factor = math.sqrt(2.0 / float(d_eff))
+            denom = 2.0 * (float(mult) ** 2) * in_dim
+            k_mat.add_(torch.exp(-sq_dists / max(denom, 1e-8)))
+        k_mat.div_(float(len(bandwidth_mults)))
 
-        chunk_embeddings: list[torch.Tensor] = []
-        r_sq_acc = 0.0
-        for (xb, yb), x_flat in zip(chunks, flat_xs):
-            out = model(xb)
-            r_b = functional_gradient(out, yb, loss_kind)
-            r_sq_acc += float(hilbert_sq_norm(r_b).item())
-            z_b = (x_flat - x_mean) / x_std
-            phi_b = norm_factor * torch.cos(z_b @ w_rff + b_rff)  # (m_b, D)
-            # Empirical embedding G_a = (1/m_a) sum_i r_i phi(x_i)^T in R^{c x D}.
-            g_a = (r_b.transpose(0, 1) @ phi_b) / float(max(1, xb.shape[0]))
-            chunk_embeddings.append(g_a)
+        # Pairwise kernel-weighted residual inner products H_{ij} = k(x_i, x_j) <r_i, r_j>.
+        r_f = r.float()
+        h_mat = k_mat * (r_f @ r_f.transpose(0, 1))
 
-        res_sq_norm = r_sq_acc / float(len(chunks))
-        (
-            _pair_mean,
-            _pair_std,
-            pair_t_stat,
-            u_stat_full,
-            jackknife_se,
-            t_stat,
-            avg_grad_sq,
-            _pair_vals,
-        ) = _u_stat_from_chunks(chunk_embeddings, eps=eps)
-        snr = u_stat_full / max(avg_grad_sq, eps)
-        denom_ref = ref_residual_sq_norm if (ref_residual_sq_norm is not None and ref_residual_sq_norm > eps) else res_sq_norm
-        effect_size = max(u_stat_full, 0.0) / max(denom_ref, eps)
+        # Exact K x K chunk-level Gram matrix A_{a,b} = mean_{i in C_a, j in C_b} H_{ij}.
+        chunk_sz = n_use // int(num_chunks)
+        gram_k = h_mat.reshape(num_chunks, chunk_sz, num_chunks, chunk_sz).mean(dim=(1, 3))
+        u_full, jack_se, t_stat, snr = _jackknife_u_stat_from_gram(gram_k, eps=eps)
 
-        return FunctionalUStatResult(
-            num_pairs=num_pairs,
-            num_features=d_eff,
-            u_stat_full=u_stat_full,
-            jackknife_se=jackknife_se,
+        denom_ref = (
+            ref_residual_sq_norm
+            if (ref_residual_sq_norm is not None and ref_residual_sq_norm > eps)
+            else res_sq_norm
+        )
+        effect_size = max(u_full, 0.0) / max(denom_ref, eps)
+
+        return KernelUStatResult(
+            num_chunks=num_chunks,
+            num_samples=n_use,
+            u_stat_full=u_full,
+            jackknife_se=jack_se,
             t_stat=t_stat,
-            pair_t_stat=pair_t_stat,
             residual_sq_norm=res_sq_norm,
             effect_size=effect_size,
             snr=snr,
         )
     finally:
         model.train(was_training)
-
-
-def evaluate_omnibus_layer_u_stat(
-    model: GrowableModel,
-    layer_idx: int,
-    prop_x: torch.Tensor,
-    rho: torch.Tensor,
-    batch_pairs: Sequence[tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]],
-    loss_kind: LossKind = "mse",
-    *,
-    num_probe: int = 8,
-    seed: int = 0,
-) -> UStatResult:
-    """Omnibus block U-statistic test H_{0,l}: E[B_l(alpha_bank)^T r] == 0.
-
-    Proposes `num_probe` diverse multi-scale incoming directions on the proposal
-    batch `(prop_x, rho)` and evaluates the unbiased full order-2 U-statistic +
-    Arvesen/Efron-Stein jackknife Student-t across all `num_probe` probes
-    simultaneously on independent held-out `batch_pairs` (still K backwards total).
-    """
-    alpha_bank, bias_bank = propose_incoming_direction(
-        model,
-        layer_idx,
-        prop_x,
-        rho,
-        num_new=num_probe,
-        seed=seed,
-    )
-    return evaluate_population_u_stat(
-        model,
-        layer_idx,
-        alpha_bank,
-        bias_bank,
-        batch_pairs,
-        loss_kind=loss_kind,
-    )

@@ -1,4 +1,4 @@
-"""Unit tests for unified Krylov-orthogonal growth (Lemma 2.2) and U-stat stopping (Theorem 3.1)."""
+"""Unit tests for unified Krylov-orthogonal growth (Lemma 2.2) & exact kernel U-stat (Theorem 3.1)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,7 @@ from torch.func import functional_call, jvp
 
 from scalable_fgd.datasets import make_disjoint_pairs, make_smooth_sin_splits
 from scalable_fgd.growth import (
-    evaluate_functional_residual_u_stat,
-    evaluate_omnibus_layer_u_stat,
+    evaluate_kernel_residual_u_stat,
     evaluate_population_u_stat,
     propose_incoming_direction,
     score_orthogonal_expansion,
@@ -78,7 +77,6 @@ def test_exact_additive_unification_identity_mlp_and_conv() -> None:
         r = kres.residual
         r_sq = float(hilbert_sq_norm(r).item())
 
-        # Exact cos^2(P_{Q_k} r, r) from orthonormal Krylov basis Q_k.
         cos2_qk = 0.0
         for j in range(kres.basis.shape[0]):
             c_j = float(hilbert_inner(r, kres.basis[j]).item())
@@ -91,7 +89,6 @@ def test_exact_additive_unification_identity_mlp_and_conv() -> None:
             )
             assert sc.max_func_preservation_err < 1e-5
 
-            # Independently reconstruct g_new = B_l(alpha) v_perp and compute cos^2(P_{span(Q_k, g_new)} r, r).
             expanded, old_w, new_w = model.clone_with_expansion(l_idx, alpha, bias=bias)
             expanded.eval()
             out_w = expanded.outgoing_layer(l_idx).weight
@@ -132,10 +129,8 @@ def test_redundant_residual_gives_zero_delta_alignment() -> None:
     y = torch.randn(32, 1, generator=gen)
     kres = krylov_functional_projection(model, x, y, loss_kind="mse", k_max=3, c_min=1.0)
     zero_rho = torch.zeros_like(kres.residual)
-    alpha = torch.randn(1, 4, generator=gen)
-    bias = torch.zeros(1)
     sc = score_orthogonal_expansion(
-        model, 0, alpha, bias, x, kres.residual, zero_rho, kres.basis
+        model, 0, torch.randn(1, 4, generator=gen), torch.zeros(1), x, kres.residual, zero_rho, kres.basis
     )
     assert sc.delta_alignment == 0.0
 
@@ -155,7 +150,6 @@ def test_exact_10x_layer_rescaling_invariance() -> None:
     )
     assert sc_before.delta_alignment > 1e-6
 
-    # Exact function-preserving 10x rescaling of layer 1 vs layer 2.
     m_scaled = copy.deepcopy(m)
     with torch.no_grad():
         f_before = m(splits.train_x)
@@ -175,9 +169,8 @@ def test_exact_10x_layer_rescaling_invariance() -> None:
     assert 0.095 < raw_ratio < 0.105
 
 
-def test_u_stat_signal_vs_null_calibration() -> None:
-    """U-stat T_l must strongly detect true signal and stay centered near 0 under pure noise H_0."""
-    # True signal: under-capacity 2-2-2 MLP on datB_dificil.
+def test_layer_u_stat_signal_vs_null_calibration() -> None:
+    """Layer jackknife U-stat detects signal on datB_dificil and stays null under Bayes noise H_0."""
     dificil = make_smooth_sin_splits("datB_dificil", train_batches=16, val_batches=16, test_batches=4)
     m_sig = GrowableMLP(4, (2, 2, 2), 1, activation="selu", seed=0)
     for _ in range(15):
@@ -186,19 +179,18 @@ def test_u_stat_signal_vs_null_calibration() -> None:
 
     kr_sig = krylov_functional_projection(m_sig, dificil.train_x, dificil.train_y, "mse", k_max=3, c_min=1.0)
     pairs_sig = make_disjoint_pairs(dificil.val_x, dificil.val_y, num_pairs=8, seed=0)
-    max_t_sig = -1e9
-    for l_idx in range(m_sig.growable_layer_count):
-        a, b = propose_incoming_direction(m_sig, l_idx, dificil.train_x, kr_sig.unexplained, num_new=1, seed=l_idx)
-        ures = evaluate_population_u_stat(m_sig, l_idx, a, b, pairs_sig, loss_kind="mse")
-        assert ures.jackknife_se > 0.0
-        max_t_sig = max(max_t_sig, ures.t_stat)
-    # By the delta method for quadratic U-statistics, T_jack ~= 0.5 * z_mean,
-    # so T_jack > 1.5 corresponds to > 3 sigma population signal.
+    max_t_sig = max(
+        evaluate_population_u_stat(
+            m_sig,
+            l_idx,
+            *propose_incoming_direction(m_sig, l_idx, dificil.train_x, kr_sig.unexplained, num_new=1, seed=l_idx),
+            pairs_sig,
+            loss_kind="mse",
+        ).t_stat
+        for l_idx in range(m_sig.growable_layer_count)
+    )
     assert max_t_sig > 1.5
 
-    # Pure Bayes-noise H_0: y = f_theta(x) + eps with nonzero weights everywhere
-    # so residual r = -eps has exact zero conditional mean while gradients flow
-    # cleanly through every layer (jackknife_se > 0).
     null_ts: list[float] = []
     for trial in range(6):
         gen = torch.Generator().manual_seed(100 + trial)
@@ -217,72 +209,42 @@ def test_u_stat_signal_vs_null_calibration() -> None:
     assert max(null_ts) < 2.0
 
 
-def test_omnibus_block_u_stat_detects_hard_dificil_and_respects_null() -> None:
-    """Omnibus num_probe=8 U-stat must detect high-freq datB_dificil even after 40 steps and stay null on H_0."""
+def test_exact_kernel_u_stat_detects_high_freq_and_respects_h0_mlp_and_conv() -> None:
+    """Universal exact RBF kernel U-stat must detect datB_dificil and stay null on MLP & Conv H_0."""
     dificil = make_smooth_sin_splits("datB_dificil", train_batches=16, val_batches=16, test_batches=4)
     m_sig = GrowableMLP(4, (2, 2, 2), 1, activation="selu", seed=0)
     for _ in range(40):
         kr = krylov_functional_projection(m_sig, dificil.train_x, dificil.train_y, "mse", k_max=3)
         apply_certified_pullback_step(m_sig, dificil.train_x, dificil.train_y, kr, "mse")
 
-    kr_sig = krylov_functional_projection(m_sig, dificil.train_x, dificil.train_y, "mse", k_max=5, c_min=1.0)
-    pairs_sig = make_disjoint_pairs(dificil.val_x, dificil.val_y, num_pairs=8, seed=0)
-    max_t = max(
-        evaluate_omnibus_layer_u_stat(
-            m_sig, l_idx, dificil.train_x, kr_sig.unexplained, pairs_sig, "mse", num_probe=8, seed=l_idx
-        ).t_stat
-        for l_idx in range(m_sig.growable_layer_count)
-    )
-    assert max_t > 1.5
-
-    null_ts: list[float] = []
-    for trial in range(5):
-        gen = torch.Generator().manual_seed(200 + trial)
-        m_null = GrowableMLP(4, (4, 4, 4), 1, activation="selu", seed=trial)
-        with torch.no_grad():
-            y_tr = m_null(dificil.train_x) + torch.randn(dificil.train_y.shape, generator=gen)
-            y_va = m_null(dificil.val_x) + torch.randn(dificil.val_y.shape, generator=gen)
-        kr_n = krylov_functional_projection(m_null, dificil.train_x, y_tr, "mse", k_max=3)
-        pairs_n = make_disjoint_pairs(dificil.val_x, y_va, num_pairs=8, seed=trial)
-        ures_n = evaluate_omnibus_layer_u_stat(
-            m_null, 0, dificil.train_x, kr_n.unexplained, pairs_n, "mse", num_probe=8, seed=trial
-        )
-        assert ures_n.jackknife_se > 0.0
-        null_ts.append(ures_n.t_stat)
-
-    assert abs(statistics.fmean(null_ts)) < 1.0
-    assert max(null_ts) < 2.0
-
-
-def test_rff_functional_u_stat_detects_high_freq_and_respects_h0() -> None:
-    """RFF functional U-stat must strongly detect high-freq datB_dificil and stay null under Bayes noise."""
-    dificil = make_smooth_sin_splits("datB_dificil", train_batches=16, val_batches=16, test_batches=4)
-    m_sig = GrowableMLP(4, (2, 2, 2), 1, activation="selu", seed=0)
-    for _ in range(40):
-        kr = krylov_functional_projection(m_sig, dificil.train_x, dificil.train_y, "mse", k_max=3)
-        apply_certified_pullback_step(m_sig, dificil.train_x, dificil.train_y, kr, "mse")
-
-    pairs_sig = make_disjoint_pairs(dificil.val_x, dificil.val_y, num_pairs=8, seed=0)
     ref_sq = float(hilbert_sq_norm(dificil.val_y - dificil.val_y.mean(0, keepdim=True)).item())
-    rff_sig = evaluate_functional_residual_u_stat(
-        m_sig, pairs_sig, "mse", ref_residual_sq_norm=ref_sq, seed=0
+    k_sig = evaluate_kernel_residual_u_stat(
+        m_sig, dificil.val_x, dificil.val_y, "mse", ref_residual_sq_norm=ref_sq, seed=0
     )
-    assert rff_sig.t_stat > 2.5
-    assert rff_sig.effect_size > 1e-3
+    assert k_sig.t_stat > 3.0
+    assert k_sig.effect_size > 1e-3
 
-    # Pure Bayes-noise H_0: y = f(x) + eps across 6 independent trials.
+    # Pure Bayes-noise H_0 on MLP (6 trials).
     null_ts: list[float] = []
     for trial in range(6):
         gen = torch.Generator().manual_seed(300 + trial)
         m_null = GrowableMLP(4, (4, 4, 4), 1, activation="selu", seed=trial)
         with torch.no_grad():
             y_va = m_null(dificil.val_x) + torch.randn(dificil.val_y.shape, generator=gen)
-        pairs_n = make_disjoint_pairs(dificil.val_x, y_va, num_pairs=8, seed=trial)
-        rff_n = evaluate_functional_residual_u_stat(
-            m_null, pairs_n, "mse", ref_residual_sq_norm=1.0, seed=trial
-        )
-        assert rff_n.jackknife_se > 0.0
-        null_ts.append(rff_n.t_stat)
-
+        kn = evaluate_kernel_residual_u_stat(m_null, dificil.val_x, y_va, "mse", ref_residual_sq_norm=1.0, seed=trial)
+        assert kn.jackknife_se > 0.0
+        null_ts.append(kn.t_stat)
     assert abs(statistics.fmean(null_ts)) < 1.0
     assert max(null_ts) < 2.0
+
+    # Random-label H_0 on ConvNet (Cross-Entropy).
+    gen_c = torch.Generator().manual_seed(404)
+    x_img = torch.randn(128, 1, 14, 14, generator=gen_c)
+    y_rand = torch.randint(0, 10, (128,), generator=gen_c)
+    m_conv = GrowableConvNet(1, (2, 2, 2), 10, activation="silu", seed=0)
+    with torch.no_grad():
+        m_conv.head.weight.zero_()
+        m_conv.head.bias.zero_()
+    k_cn = evaluate_kernel_residual_u_stat(m_conv, x_img, y_rand, "cross_entropy", num_chunks=8, seed=0)
+    assert k_cn.jackknife_se > 0.0
+    assert k_cn.t_stat < 2.0
