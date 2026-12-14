@@ -151,7 +151,7 @@ def train_fixed_krylov_pullback(
     adaptive_damping: bool = True,
     precond_mode: PrecondMode = "jacobi_diag",
     step_scale: float = 1.0,
-    tau_pull: float = 0.5,
+    tau_pull: float = 0.9,
     max_damping_retries: int = 2,
     seed: int = 0,
 ) -> dict[str, Any]:
@@ -318,23 +318,25 @@ def run_poc_1a(
     results: dict[str, Any] = {}
 
     # 1A.1 smooth_sin N=1024 fixed 4-16-16-16-1 (641p), 3 seeds.
+    # Compares C^infty activations (SiLU, GELU; exact Theorem 2.3 smoothness hypothesis)
+    # and v1's non-C^1 SELU activation (bs=512 avoids single-point z=0 kink pinning).
     smooth_res: dict[str, Any] = {}
-    for label, k_m, n_steps in (
-        ("pcgls_k5_lm_1200", 5, 1200),
-        ("pcgls_k5_lm_2400", 5, 2400),
-        ("pcgls_k8_lm_1200", 8, 1200),
+    for label, act, n_ep, bs in (
+        ("pcgls_k5_lm_silu_1200", "silu", 1200, 1024),
+        ("pcgls_k5_lm_gelu_1200", "gelu", 1200, 1024),
+        ("pcgls_k5_lm_selu_1200", "selu", 600, 512),
     ):
         runs = []
         for seed in (0, 1, 2):
-            m = GrowableMLP(4, (16, 16, 16), 1, activation="selu", seed=seed).to(device)
+            m = GrowableMLP(4, (16, 16, 16), 1, activation=act, seed=seed).to(device)
             runs.append(
                 train_fixed_krylov_pullback(
                     m,
                     smooth_splits,
                     "mse",
-                    num_epochs=n_steps,
-                    batch_size=int(smooth_splits.train_x.shape[0]),
-                    k_max=k_m,
+                    num_epochs=n_ep,
+                    batch_size=bs,
+                    k_max=5,
                     c_min=0.95,
                     damping=1e-2,
                     adaptive_damping=True,
@@ -353,14 +355,14 @@ def run_poc_1a(
             flush=True,
         )
 
-    for label, lr, n_steps, bs in (
-        ("adamw_lr1e-2_2400_fb", 1e-2, 2400, 1024),
-        ("adamw_lr3e-3_2400_fb", 3e-3, 2400, 1024),
-        ("adamw_lr3e-3_400ep_mb", 3e-3, 400, 64),  # v1 reference budget: 400 epochs x 16 batches = 6400 steps
+    for label, act, lr, n_steps, bs in (
+        ("adamw_silu_2400_fb", "silu", 1e-2, 2400, 1024),
+        ("adamw_gelu_2400_fb", "gelu", 1e-2, 2400, 1024),
+        ("adamw_selu_2400_fb", "selu", 1e-2, 2400, 1024),
     ):
         runs = []
         for seed in (0, 1, 2):
-            m = GrowableMLP(4, (16, 16, 16), 1, activation="selu", seed=seed).to(device)
+            m = GrowableMLP(4, (16, 16, 16), 1, activation=act, seed=seed).to(device)
             runs.append(
                 train_fixed_adamw(
                     m,
@@ -810,46 +812,53 @@ def run_poc_1c(
     results: dict[str, Any] = {}
 
     # 1C.1a smooth_sin budgeted 600p (4 seeds 0..3, k=5, 1 neuron/event) vs v1 CAGE-NAS 0.9575±0.0038
-    budgeted_runs = []
-    for seed in (0, 1, 2, 3):
-        m = GrowableMLP(4, (2, 2, 2), 1, activation="selu", seed=seed).to(device)
-        r = run_unified_train_and_grow(
-            m,
-            smooth_splits,
-            "mse",
-            param_budget=600,
-            max_growth_events=45,
-            num_new_per_growth=1,
-            epochs_per_round=20,
-            max_bursts_per_round=2,
-            stall_rel_tol=0.03,
-            final_polish_epochs=1200,
-            k_max=5,
-            u_stat_threshold=None,
-            seed=seed,
-        )
-        budgeted_runs.append(r)
+    for act_label, act_name, bs_run, ep_round, polish_ep in (
+        ("smooth_sin_budgeted_600_silu", "silu", 1024, 20, 1200),
+        ("smooth_sin_budgeted_600_gelu", "gelu", 1024, 20, 1200),
+        ("smooth_sin_budgeted_600_selu", "selu", 512, 10, 600),
+    ):
+        budgeted_runs = []
+        for seed in (0, 1, 2, 3):
+            m = GrowableMLP(4, (2, 2, 2), 1, activation=act_name, seed=seed).to(device)
+            r = run_unified_train_and_grow(
+                m,
+                smooth_splits,
+                "mse",
+                param_budget=600,
+                max_growth_events=45,
+                num_new_per_growth=1,
+                epochs_per_round=ep_round,
+                max_bursts_per_round=2,
+                stall_rel_tol=0.03,
+                final_polish_epochs=polish_ep,
+                batch_size=bs_run,
+                k_max=5,
+                u_stat_threshold=None,
+                seed=seed,
+            )
+            budgeted_runs.append(r)
+            print(
+                f"[1C.1 smooth_sin {act_name:4s} 600p s={seed}] {r['start_arch']}->{r['final_arch']} "
+                f"({r['params']}p, {r['num_growth_events']}g, {r['steps']} steps) | test_acc={r['test_acc']:.4f} "
+                f"| test_mse={r['test_loss']:.5f} | tr_mse={r['train_loss']:.5f} "
+                f"| acc_rate={r['accept_rate']*100:.1f}% | {r['wall_seconds']:.2f}s",
+                flush=True,
+            )
+        results[act_label] = _aggregate_seed_runs(budgeted_runs)
         print(
-            f"[1C.1 smooth_sin budgeted s={seed}] {r['start_arch']}->{r['final_arch']} "
-            f"({r['params']}p, {r['num_growth_events']}g, {r['steps']} steps) | test_acc={r['test_acc']:.4f} "
-            f"| test_mse={r['test_loss']:.5f} | tr_mse={r['train_loss']:.5f} "
-            f"| acc_rate={r['accept_rate']*100:.1f}% | {r['wall_seconds']:.2f}s",
+            f"--> [1C.1 {act_name:4s} budgeted 4-seed mean] test_acc="
+            f"{results[act_label]['test_acc_mean']:.4f}±"
+            f"{results[act_label]['test_acc_std']:.4f} "
+            f"@ {results[act_label]['params_mean']:.1f}p "
+            f"| {results[act_label]['wall_seconds_mean']:.1f}s/seed "
+            f"(v1 CAGE-NAS ref: 0.9575±0.0038 @ ~575p; Fixed AdamW ref: 0.9285 @ 614p)",
             flush=True,
         )
-    results["smooth_sin_budgeted_600"] = _aggregate_seed_runs(budgeted_runs)
-    print(
-        f"--> [1C.1 smooth_sin budgeted 4-seed mean] test_acc="
-        f"{results['smooth_sin_budgeted_600']['test_acc_mean']:.4f}±"
-        f"{results['smooth_sin_budgeted_600']['test_acc_std']:.4f} "
-        f"@ {results['smooth_sin_budgeted_600']['params_mean']:.1f}p "
-        f"(v1 CAGE-NAS ref: 0.9575±0.0038 @ ~575p; Fixed AdamW ref: 0.9285 @ 614p)",
-        flush=True,
-    )
 
-    # 1C.1b smooth_sin budget-free (exact kernel U-stat, k=5, 1 neuron/event)
+    # 1C.1b smooth_sin budget-free (exact kernel U-stat, k=5, SiLU, 1 neuron/event)
     bf_runs = []
     for seed in (0, 1, 2, 3):
-        m = GrowableMLP(4, (2, 2, 2), 1, activation="selu", seed=seed).to(device)
+        m = GrowableMLP(4, (2, 2, 2), 1, activation="silu", seed=seed).to(device)
         r = run_unified_train_and_grow(
             m,
             smooth_splits,
@@ -877,11 +886,11 @@ def run_poc_1c(
         )
     results["smooth_sin_budget_free"] = _aggregate_seed_runs(bf_runs)
 
-    # 1C.2 datB_facil vs datB_dificil (budget-free exact kernel U-stat, k=5, 2 seeds each)
+    # 1C.2 datB_facil vs datB_dificil (budget-free exact kernel U-stat, k=5, SiLU, 2 seeds each)
     for preset_name, sp in (("datB_facil", facil_splits), ("datB_dificil", dificil_splits)):
         runs = []
         for seed in (0, 1):
-            m = GrowableMLP(4, (2, 2, 2), 1, activation="selu", seed=seed).to(device)
+            m = GrowableMLP(4, (2, 2, 2), 1, activation="silu", seed=seed).to(device)
             r = run_unified_train_and_grow(
                 m,
                 sp,

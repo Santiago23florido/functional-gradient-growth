@@ -52,14 +52,14 @@ class AdaptiveDampingState:
 
     damping: float = 1e-2
     damping_min: float = 1e-6
-    damping_max: float = 1e5
+    damping_max: float = 1e2
     reject_grow: float = 4.0
     backtrack_grow: float = 1.5
     clean_shrink: float = 0.7
 
     def on_accept(self, backtracks: int, defect: float, cos_phi: float) -> None:
         del cos_phi
-        if backtracks == 0 and defect <= 0.25:
+        if backtracks == 0 and defect <= 0.5:
             self.damping = max(self.damping_min, self.damping * self.clean_shrink)
         elif backtracks >= 2:
             self.damping = min(self.damping_max, self.damping * self.backtrack_grow)
@@ -113,7 +113,7 @@ def apply_certified_pullback_step(
     krylov: KrylovResult,
     loss_kind: LossKind = "mse",
     *,
-    tau_pull: float = 0.5,
+    tau_pull: float = 0.9,
     step_scale: float = 1.0,
     max_backtracks: int = 12,
     shrink_factor: float = 0.5,
@@ -302,7 +302,7 @@ def step_certified_pcgls(
     damping: float = 0.0,
     damping_state: AdaptiveDampingState | None = None,
     preconditioner: JacobiPreconditioner | None = None,
-    tau_pull: float = 0.5,
+    tau_pull: float = 0.9,
     step_scale: float = 1.0,
     max_damping_retries: int = 3,
 ) -> tuple[KrylovResult, PullbackStepResult]:
