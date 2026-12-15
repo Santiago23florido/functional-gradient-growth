@@ -71,7 +71,7 @@ class UStatResult:
 
 @dataclass(frozen=True)
 class KernelUStatResult:
-    """Exact multi-scale RBF kernel functional residual U-statistic (forward-only)."""
+    """Exact sample-level multi-scale RBF kernel residual U-statistic (forward-only)."""
 
     num_chunks: int
     num_samples: int
@@ -81,6 +81,7 @@ class KernelUStatResult:
     residual_sq_norm: float
     effect_size: float
     snr: float
+    best_scale: float = 0.0
 
 
 def _outgoing_param_name(model: GrowableModel, layer_idx: int) -> str:
@@ -531,75 +532,103 @@ def evaluate_kernel_residual_u_stat(
     *,
     num_chunks: int = 16,
     max_samples: int = 2048,
-    bandwidth_mults: Sequence[float] = (0.25, 0.5, 1.0, 2.0),
+    bandwidth_mults: Sequence[float] = (0.2, 0.4, 0.8, 1.6),
     ref_residual_sq_norm: float | None = None,
     seed: int = 0,
     eps: float = 1e-15,
 ) -> KernelUStatResult:
-    """Universal forward-only exact multi-scale RBF kernel U-statistic for H_0: E[r(x)|x] == 0.
+    """Universal forward-only sample-level multi-scale RBF kernel U-statistic for H_0: E[r(x)|x] == 0.
 
-    Computes the exact RKHS chunk Gram matrix:
-        A_{a,b} = (1 / (m_a m_b)) sum_{i in C_a, j in C_b} k(x_i, x_j) <r_i, r_j>
-    with zero random-feature approximation noise, zero backward passes, and zero
-    dataset-specific switches (Gretton et al., 2012; Arvesen, 1969; Efron & Stein, 1981).
+    Uses the exact sample-level pairwise kernel matrix H_{ij}^{(b)} = k_b(x_i, x_j) <r_i, r_j>
+    calibrated by the median pairwise distance (Gretton et al., 2012), taking the max Student-t
+    statistic across bandwidth scales (Schrab et al., 2023) with exact Arvesen (1969) /
+    Efron-Stein (1981) leave-one-out jackknife variance and kernel-sparsity-normalized effect size.
+    Zero random chunking noise, zero backward passes, zero dataset-specific switches.
     """
+    del num_chunks  # kept for backward-compatible signature; sample-level jackknife uses all n samples.
     n_total = int(val_x.shape[0])
     n_use = min(n_total, int(max_samples))
-    n_use = (n_use // int(num_chunks)) * int(num_chunks)
-    if n_use < 4 * int(num_chunks):
-        raise ValueError(f"Validation set too small ({n_total}) for {num_chunks} chunks.")
+    if n_use < 16:
+        raise ValueError(f"Validation set too small ({n_total}) for kernel U-statistic.")
 
-    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 4242)
-    perm = torch.randperm(n_total, generator=gen)[:n_use].to(val_x.device)
-    x_sub = val_x[perm]
-    y_sub = val_y[perm]
+    if n_use < n_total:
+        gen = torch.Generator(device="cpu").manual_seed(int(seed) + 4242)
+        perm = torch.randperm(n_total, generator=gen)[:n_use].to(val_x.device)
+        x_sub = val_x[perm]
+        y_sub = val_y[perm]
+    else:
+        x_sub = val_x
+        y_sub = val_y
 
     was_training = model.training
     model.eval()
     try:
         out = model(x_sub)
-        r = functional_gradient(out, y_sub, loss_kind)
+        r = functional_gradient(out, y_sub, loss_kind).float()
         res_sq_norm = float(hilbert_sq_norm(r).item())
-
-        x_flat = x_sub.reshape(n_use, -1).float()
-        x_mean = x_flat.mean(dim=0, keepdim=True)
-        x_std = x_flat.std(dim=0, keepdim=True).clamp_min(1e-6)
-        z = (x_flat - x_mean) / x_std
-        in_dim = float(z.shape[1])
-
-        # Exact pairwise squared Euclidean distances and multi-scale Gaussian RBF kernel.
-        sq_dists = torch.cdist(z, z, p=2.0).pow(2)
-        k_mat = torch.zeros_like(sq_dists)
-        for mult in bandwidth_mults:
-            denom = 2.0 * (float(mult) ** 2) * in_dim
-            k_mat.add_(torch.exp(-sq_dists / max(denom, 1e-8)))
-        k_mat.div_(float(len(bandwidth_mults)))
-
-        # Pairwise kernel-weighted residual inner products H_{ij} = k(x_i, x_j) <r_i, r_j>.
-        r_f = r.float()
-        h_mat = k_mat * (r_f @ r_f.transpose(0, 1))
-
-        # Exact K x K chunk-level Gram matrix A_{a,b} = mean_{i in C_a, j in C_b} H_{ij}.
-        chunk_sz = n_use // int(num_chunks)
-        gram_k = h_mat.reshape(num_chunks, chunk_sz, num_chunks, chunk_sz).mean(dim=(1, 3))
-        u_full, jack_se, t_stat, snr = _jackknife_u_stat_from_gram(gram_k, eps=eps)
+        if not (res_sq_norm > eps):
+            return KernelUStatResult(
+                num_chunks=n_use,
+                num_samples=n_use,
+                u_stat_full=0.0,
+                jackknife_se=0.0,
+                t_stat=0.0,
+                residual_sq_norm=res_sq_norm,
+                effect_size=0.0,
+                snr=0.0,
+                best_scale=0.0,
+            )
 
         denom_ref = (
             ref_residual_sq_norm
             if (ref_residual_sq_norm is not None and ref_residual_sq_norm > eps)
             else res_sq_norm
         )
-        effect_size = max(u_full, 0.0) / max(denom_ref, eps)
 
-        return KernelUStatResult(
-            num_chunks=num_chunks,
-            num_samples=n_use,
-            u_stat_full=u_full,
-            jackknife_se=jack_se,
-            t_stat=t_stat,
-            residual_sq_norm=res_sq_norm,
-            effect_size=effect_size,
-            snr=snr,
+        # Standardize active features only (std > 1e-5) so constant pixels (e.g. MNIST borders) stay 0.
+        x_flat = x_sub.reshape(n_use, -1).float()
+        x_std = x_flat.std(dim=0, keepdim=True)
+        z = torch.where(
+            x_std > 1e-5,
+            (x_flat - x_flat.mean(dim=0, keepdim=True)) / x_std.clamp_min(1e-5),
+            torch.zeros_like(x_flat),
         )
+
+        # Exact pairwise squared distances & median heuristic bandwidth (Gretton et al., 2012).
+        sq_dists = torch.cdist(z, z, p=2.0).pow(2)
+        triu_mask = torch.triu(torch.ones((n_use, n_use), dtype=torch.bool, device=sq_dists.device), diagonal=1)
+        med_sq = float(torch.median(sq_dists[triu_mask]).clamp_min(1e-6).item())
+
+        rr = r @ r.transpose(0, 1)
+        inv_pairs = 1.0 / float(n_use * (n_use - 1))
+
+        best_res: KernelUStatResult | None = None
+        fallback_res: KernelUStatResult | None = None
+        for mult in bandwidth_mults:
+            scale = float(mult)
+            k_mat = torch.exp(-sq_dists / max((scale * scale) * med_sq, 1e-8))
+            k_off_mean = float((k_mat.sum() - torch.diagonal(k_mat).sum()).item()) * inv_pairs
+            h_mat = k_mat * rr
+            u_full, jack_se, t_stat, snr = _jackknife_u_stat_from_gram(h_mat, eps=eps)
+            effect_size = max(u_full, 0.0) / max(max(k_off_mean, 1e-8) * denom_ref, eps)
+            cand = KernelUStatResult(
+                num_chunks=n_use,
+                num_samples=n_use,
+                u_stat_full=u_full,
+                jackknife_se=jack_se,
+                t_stat=t_stat,
+                residual_sq_norm=res_sq_norm,
+                effect_size=effect_size,
+                snr=snr,
+                best_scale=scale,
+            )
+            fallback_res = cand
+            if k_off_mean < 1e-5:
+                continue
+            if best_res is None or cand.t_stat > best_res.t_stat:
+                best_res = cand
+
+        assert (best_res or fallback_res) is not None
+        return best_res if best_res is not None else fallback_res  # type: ignore[return-value]
     finally:
         model.train(was_training)

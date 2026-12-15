@@ -1,9 +1,10 @@
-"""PoC 1.8 validation suite: Unified O(P) LM-PCGLS + Exact Kernel U-Stat.
+"""PoC 1.9 validation suite: Unified O(P) LM-PCGLS + Max-Scale Exact Kernel U-Stat.
 
 Zero dataset-specific switches in the algorithm:
   - Training: Jacobi-PCGLS + Exact LM-Hilbert Pullback (eta_LM = <r,g>/(L_s||g||^2 + lam<u,Mu>))
   - Growth location: Krylov-orthogonal additive score Delta A_l(alpha) on rho = r - P_{Q_k} r
-  - Budget-free stopping: single universal exact multi-scale RBF kernel U-statistic (forward-only)
+  - Budget-free stopping: single universal deterministic sample-level multi-scale RBF kernel
+    max-U-statistic (Gretton et al., 2012; Schrab et al., 2023; Arvesen, 1969; Efron & Stein, 1981)
 """
 
 from __future__ import annotations
@@ -515,7 +516,7 @@ def run_poc_1b(
     k_du = evaluate_kernel_residual_u_stat(m_du, dificil_splits.val_x, dificil_splits.val_y, "mse", ref_residual_sq_norm=ref_dificil)
 
     h0_reg_ts: list[float] = []
-    for trial in range(10):
+    for trial in range(20):
         gen_n = torch.Generator(device="cpu").manual_seed(500 + trial)
         m_null = GrowableMLP(4, (4, 4, 4), 1, activation="selu", seed=trial).to(device)
         with torch.no_grad():
@@ -529,10 +530,10 @@ def run_poc_1b(
         "smooth_sin_under": {"t_stat": k_su.t_stat, "effect_size": k_su.effect_size, "snr": k_su.snr},
         "datB_dificil_under": {"t_stat": k_du.t_stat, "effect_size": k_du.effect_size, "snr": k_du.snr},
         "regression_h0_null": {
-            "num_trials": 10,
+            "num_trials": 20,
             "mean_t": statistics.fmean(h0_reg_ts),
             "max_t": max(h0_reg_ts),
-            "fp_at_1.6": sum(t >= 1.6 for t in h0_reg_ts) / 10.0,
+            "fp_at_2.0": sum(t >= 2.0 for t in h0_reg_ts) / 20.0,
         },
     }
     print(
@@ -540,7 +541,7 @@ def run_poc_1b(
         f"facil_solved T={k_fs.t_stat:.2f} (eff={k_fs.effect_size:.2e}) | "
         f"smooth_under T={k_su.t_stat:.2f} (eff={k_su.effect_size:.2e}) | "
         f"dificil_under T={k_du.t_stat:.2f} (eff={k_du.effect_size:.2e}) | "
-        f"H0_reg mean={gate2['regression_h0_null']['mean_t']:.2f} (max={gate2['regression_h0_null']['max_t']:.2f}, FP={gate2['regression_h0_null']['fp_at_1.6']*100:.0f}%)",
+        f"H0_reg mean={gate2['regression_h0_null']['mean_t']:.2f} (max={gate2['regression_h0_null']['max_t']:.2f}, FP@2.0={gate2['regression_h0_null']['fp_at_2.0']*100:.0f}%)",
         flush=True,
     )
 
@@ -555,7 +556,7 @@ def run_poc_1b(
         k_cl = evaluate_kernel_residual_u_stat(m_cl, mnist_conv.val_x, mnist_conv.val_y, "cross_entropy", ref_residual_sq_norm=ref_m)
 
         h0_m_ts: list[float] = []
-        for trial in range(5):
+        for trial in range(10):
             gen_m = torch.Generator(device="cpu").manual_seed(900 + trial)
             r_va = torch.randint(0, 10, (mnist_conv.val_x.shape[0],), generator=gen_m)
             y_va_r = torch.nn.functional.one_hot(r_va, num_classes=10).float().to(device)
@@ -569,15 +570,15 @@ def run_poc_1b(
         gate2["mnist_conv_under"] = {"t_stat": k_cu.t_stat, "effect_size": k_cu.effect_size, "snr": k_cu.snr}
         gate2["mnist_conv_large"] = {"t_stat": k_cl.t_stat, "effect_size": k_cl.effect_size, "snr": k_cl.snr}
         gate2["mnist_h0_null"] = {
-            "num_trials": 5,
+            "num_trials": 10,
             "mean_t": statistics.fmean(h0_m_ts),
             "max_t": max(h0_m_ts),
-            "fp_at_1.6": sum(t >= 1.6 for t in h0_m_ts) / 5.0,
+            "fp_at_2.0": sum(t >= 2.0 for t in h0_m_ts) / 10.0,
         }
         print(
             f"[Gate 2 MNIST Exact Kernel] conv_under T={k_cu.t_stat:.2f} (eff={k_cu.effect_size:.2e}) | "
             f"conv_large T={k_cl.t_stat:.2f} (eff={k_cl.effect_size:.2e}) | "
-            f"H0_mnist mean={gate2['mnist_h0_null']['mean_t']:.2f} (max={gate2['mnist_h0_null']['max_t']:.2f}, FP={gate2['mnist_h0_null']['fp_at_1.6']*100:.0f}%)",
+            f"H0_mnist mean={gate2['mnist_h0_null']['mean_t']:.2f} (max={gate2['mnist_h0_null']['max_t']:.2f}, FP@2.0={gate2['mnist_h0_null']['fp_at_2.0']*100:.0f}%)",
             flush=True,
         )
 
@@ -605,7 +606,7 @@ def run_unified_train_and_grow(
     precond_mode: PrecondMode = "jacobi_diag",
     step_scale: float = 1.0,
     u_stat_threshold: float | None = None,
-    kernel_effect_tol: float = 2e-5,
+    kernel_effect_tol: float = 1e-3,
     stop_patience: int = 2,
     min_delta_alignment: float = 1e-6,
     seed: int = 0,
@@ -811,51 +812,46 @@ def run_poc_1c(
 
     results: dict[str, Any] = {}
 
-    # 1C.1a smooth_sin budgeted 600p (4 seeds 0..3, k=5, 1 neuron/event) vs v1 CAGE-NAS 0.9575±0.0038
-    for act_label, act_name, bs_run, ep_round, polish_ep in (
-        ("smooth_sin_budgeted_600_silu", "silu", 1024, 20, 1200),
-        ("smooth_sin_budgeted_600_gelu", "gelu", 1024, 20, 1200),
-        ("smooth_sin_budgeted_600_selu", "selu", 512, 10, 600),
-    ):
-        budgeted_runs = []
-        for seed in (0, 1, 2, 3):
-            m = GrowableMLP(4, (2, 2, 2), 1, activation=act_name, seed=seed).to(device)
-            r = run_unified_train_and_grow(
-                m,
-                smooth_splits,
-                "mse",
-                param_budget=600,
-                max_growth_events=45,
-                num_new_per_growth=1,
-                epochs_per_round=ep_round,
-                max_bursts_per_round=2,
-                stall_rel_tol=0.03,
-                final_polish_epochs=polish_ep,
-                batch_size=bs_run,
-                k_max=5,
-                u_stat_threshold=None,
-                seed=seed,
-            )
-            budgeted_runs.append(r)
-            print(
-                f"[1C.1 smooth_sin {act_name:4s} 600p s={seed}] {r['start_arch']}->{r['final_arch']} "
-                f"({r['params']}p, {r['num_growth_events']}g, {r['steps']} steps) | test_acc={r['test_acc']:.4f} "
-                f"| test_mse={r['test_loss']:.5f} | tr_mse={r['train_loss']:.5f} "
-                f"| acc_rate={r['accept_rate']*100:.1f}% | {r['wall_seconds']:.2f}s",
-                flush=True,
-            )
-        results[act_label] = _aggregate_seed_runs(budgeted_runs)
+    # 1C.1a smooth_sin budgeted 600p (4 seeds 0..3, k=5, SiLU C^infty, 1 neuron/event) vs v1 CAGE-NAS 0.9575±0.0038
+    budgeted_runs = []
+    for seed in (0, 1, 2, 3):
+        m = GrowableMLP(4, (2, 2, 2), 1, activation="silu", seed=seed).to(device)
+        r = run_unified_train_and_grow(
+            m,
+            smooth_splits,
+            "mse",
+            param_budget=600,
+            max_growth_events=45,
+            num_new_per_growth=1,
+            epochs_per_round=20,
+            max_bursts_per_round=2,
+            stall_rel_tol=0.03,
+            final_polish_epochs=1200,
+            batch_size=1024,
+            k_max=5,
+            u_stat_threshold=None,
+            seed=seed,
+        )
+        budgeted_runs.append(r)
         print(
-            f"--> [1C.1 {act_name:4s} budgeted 4-seed mean] test_acc="
-            f"{results[act_label]['test_acc_mean']:.4f}±"
-            f"{results[act_label]['test_acc_std']:.4f} "
-            f"@ {results[act_label]['params_mean']:.1f}p "
-            f"| {results[act_label]['wall_seconds_mean']:.1f}s/seed "
-            f"(v1 CAGE-NAS ref: 0.9575±0.0038 @ ~575p; Fixed AdamW ref: 0.9285 @ 614p)",
+            f"[1C.1 smooth_sin silu 600p s={seed}] {r['start_arch']}->{r['final_arch']} "
+            f"({r['params']}p, {r['num_growth_events']}g, {r['steps']} steps) | test_acc={r['test_acc']:.4f} "
+            f"| test_mse={r['test_loss']:.5f} | tr_mse={r['train_loss']:.5f} "
+            f"| acc_rate={r['accept_rate']*100:.1f}% | {r['wall_seconds']:.2f}s",
             flush=True,
         )
+    results["smooth_sin_budgeted_600_silu"] = _aggregate_seed_runs(budgeted_runs)
+    print(
+        f"--> [1C.1 silu budgeted 4-seed mean] test_acc="
+        f"{results['smooth_sin_budgeted_600_silu']['test_acc_mean']:.4f}±"
+        f"{results['smooth_sin_budgeted_600_silu']['test_acc_std']:.4f} "
+        f"@ {results['smooth_sin_budgeted_600_silu']['params_mean']:.1f}p "
+        f"| {results['smooth_sin_budgeted_600_silu']['wall_seconds_mean']:.1f}s/seed "
+        f"(v1 CAGE-NAS ref: 0.9575±0.0038 @ ~575p; Fixed AdamW ref: 0.9285 @ 614p)",
+        flush=True,
+    )
 
-    # 1C.1b smooth_sin budget-free (exact kernel U-stat, k=5, SiLU, 1 neuron/event)
+    # 1C.1b smooth_sin budget-free (exact max-scale kernel U-stat, k=5, SiLU, 1 neuron/event)
     bf_runs = []
     for seed in (0, 1, 2, 3):
         m = GrowableMLP(4, (2, 2, 2), 1, activation="silu", seed=seed).to(device)
@@ -863,16 +859,16 @@ def run_poc_1c(
             m,
             smooth_splits,
             "mse",
-            param_budget=900,
-            max_growth_events=50,
+            param_budget=950,
+            max_growth_events=60,
             num_new_per_growth=1,
             epochs_per_round=20,
             max_bursts_per_round=2,
             stall_rel_tol=0.03,
-            final_polish_epochs=1000,
+            final_polish_epochs=1200,
             k_max=5,
-            u_stat_threshold=1.6,
-            kernel_effect_tol=2e-5,
+            u_stat_threshold=2.0,
+            kernel_effect_tol=1e-3,
             stop_patience=2,
             seed=seed,
         )
@@ -886,7 +882,7 @@ def run_poc_1c(
         )
     results["smooth_sin_budget_free"] = _aggregate_seed_runs(bf_runs)
 
-    # 1C.2 datB_facil vs datB_dificil (budget-free exact kernel U-stat, k=5, SiLU, 2 seeds each)
+    # 1C.2 datB_facil vs datB_dificil (budget-free exact max-scale kernel U-stat, k=5, SiLU, 2 seeds each)
     for preset_name, sp in (("datB_facil", facil_splits), ("datB_dificil", dificil_splits)):
         runs = []
         for seed in (0, 1):
@@ -895,16 +891,16 @@ def run_poc_1c(
                 m,
                 sp,
                 "mse",
-                param_budget=900,
-                max_growth_events=50,
+                param_budget=950,
+                max_growth_events=60,
                 num_new_per_growth=1,
                 epochs_per_round=20,
                 max_bursts_per_round=2,
                 stall_rel_tol=0.03,
-                final_polish_epochs=800,
+                final_polish_epochs=1500,
                 k_max=5,
-                u_stat_threshold=1.6,
-                kernel_effect_tol=2e-5,
+                u_stat_threshold=2.0,
+                kernel_effect_tol=1e-3,
                 stop_patience=2,
                 seed=seed,
             )
@@ -918,7 +914,7 @@ def run_poc_1c(
             )
         results[f"{preset_name}_budget_free"] = _aggregate_seed_runs(runs)
 
-    # 1C.3 MNIST ConvNet end-to-end unified growth (EXACT SAME exact kernel U-stat, zero switch!)
+    # 1C.3 MNIST ConvNet end-to-end unified growth (EXACT SAME max-scale kernel U-stat, zero switch!)
     if mnist_conv is not None:
         m_grow = GrowableConvNet(1, (2, 4, 4), 10, activation="silu", seed=0).to(device)
         r_grow = run_unified_train_and_grow(
@@ -935,8 +931,8 @@ def run_poc_1c(
             proposal_batch_size=1024,
             k_max=5,
             c_min=0.90,
-            u_stat_threshold=1.6,
-            kernel_effect_tol=2e-5,
+            u_stat_threshold=2.0,
+            kernel_effect_tol=1e-3,
             stop_patience=2,
             seed=0,
         )
@@ -983,7 +979,7 @@ def _git_metadata() -> dict[str, str]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Scalable O(P) Unified LM-PCGLS PoC 1.8")
+    parser = argparse.ArgumentParser(description="Run Scalable O(P) Unified LM-PCGLS PoC 1.9")
     parser.add_argument("--output-dir", type=Path, default=Path("results/v2/poc1"))
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--device", type=str, default="auto")
@@ -997,7 +993,7 @@ def main() -> None:
         torch.cuda.manual_seed_all(0)
 
     print(
-        f"=== Scalable FGD v2 PoC 1.8 (Exact LM-Hilbert PCGLS + Exact Kernel U-Stat) "
+        f"=== Scalable FGD v2 PoC 1.9 (Exact LM-Hilbert PCGLS + Max-Scale Exact Kernel U-Stat) "
         f"| device={device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'}) "
         f"| torch={torch.__version__} ===",
         flush=True,
@@ -1033,7 +1029,7 @@ def main() -> None:
 
     summary = {
         "meta": {
-            "suite": "poc1_8_exact_lm_hilbert_exact_kernel",
+            "suite": "poc1_9_exact_lm_hilbert_maxscale_kernel",
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "hostname": platform.node(),
             "python": platform.python_version(),
@@ -1052,7 +1048,7 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     out_path = args.output_dir / "poc1_summary.json"
     out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print(f"\n=== PoC 1.8 finished in {total_wall:.1f}s -> saved {out_path} ===", flush=True)
+    print(f"\n=== PoC 1.9 finished in {total_wall:.1f}s -> saved {out_path} ===", flush=True)
 
 
 if __name__ == "__main__":
